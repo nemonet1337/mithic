@@ -36,10 +36,11 @@ pub async fn register_user(db: &Db, request: SignupRequest, instance_url: &str) 
         ));
     }
 
-    let password_hash = hash_password(&request.password)?;
-
     // 鍵生成は CPU バウンドなのでブロッキングプールで実行
-    let (private_pem, public_pem) = tokio::task::spawn_blocking(generate_keypair)
+    let (password_hash, (private_pem, public_pem)) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            Ok((hash_password(&request.password)?, generate_keypair()?))
+        })
         .await
         .map_err(|e| AppError::Internal(format!("Key generation task failed: {e}")))??;
 
@@ -72,7 +73,12 @@ pub async fn authenticate_user(db: &Db, username: &str, password: &str) -> Resul
         .as_ref()
         .ok_or_else(|| AppError::Unauthorized("Invalid username or password".to_string()))?;
 
-    if !verify_password(password, hash)? {
+    let password = password.to_owned();
+    let hash = hash.clone();
+    let valid = tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    if !valid {
         return Err(AppError::Unauthorized(
             "Invalid username or password".to_string(),
         ));

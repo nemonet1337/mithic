@@ -15,11 +15,11 @@ pub const TRENDING_JSON_TTL_SECS: u64 = 60;
 
 /// local / global 先頭ページのキャッシュキー
 pub fn timeline_json_key(kind: &str, limit: usize) -> String {
-    format!("tl:json:{kind}:limit={limit}")
+    format!("tl:json:v2:{kind}:limit={limit}")
 }
 
 pub fn trending_json_key(limit: usize) -> String {
-    format!("tl:json:trending:limit={limit}")
+    format!("tl:json:v2:trending:limit={limit}")
 }
 
 /// 公開タイムライン JSON キャッシュを無効化 (投稿時)

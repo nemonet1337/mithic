@@ -6,7 +6,7 @@
 
 - **言語**: Rust (edition 2024)
 - **Webフレームワーク**: Axum 0.8
-- **データベース**: PostgreSQL 18 (sqlx 0.8, runtime query_as / migrate!)
+- **データベース**: PostgreSQL 18 (sqlx 0.9, runtime query_as / migrate!)
 - **マイグレーション**: `backend/migrations/0001_init.sql` を起動時に自動適用
 - **キャッシュ/キュー**: Redis (8)
 - **非同期ランタイム**: Tokio 1.0
@@ -25,9 +25,9 @@
 - **スタイリング**: Tailwind CSS 4.x (Trunk standalone CLI, `Trunk.toml` で `tailwindcss = "4.x"`)
 - **状態管理**: Leptos Signals (組み込み)
 - **ルーティング**: leptos_router (Leptos組み込み)
-- **HTTPクライアント**: gloo-net 0.6 (fetch / WebSocket)
+- **HTTPクライアント**: gloo-net 0.7 (fetch / WebSocket)
 - **トークン保管**: gloo-storage 経由の LocalStorage (`store/auth.rs`)
-- **WebSocket**: gloo-net 0.6 (WebSocket) + gloo-timers 0.3 (再接続タイマー)
+- **WebSocket**: gloo-net 0.7 (WebSocket) + gloo-timers 0.4 (再接続タイマー)
 - **アイコン**: icondata + leptos_icons (Feather / Lucide Icons)
 - **型シリアライズ**: serde + serde_json (gloo-net の JSON fetch)
 

@@ -40,12 +40,14 @@ pub fn TimelineColumn(kind: TimelineKind) -> impl IntoView {
     let kind_str = kind.api();
 
     Effect::new(move |_| {
+        stream.refresh.track();
         let token = auth.token.get();
         if let Some(tok) = token {
             is_loading.set(true);
-            wasm_bindgen_futures::spawn_local(async move {
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
                 match crate::api::notes::fetch_timeline(&tok, kind_str, None).await {
                     Ok(fetched) => {
+                        has_more.set(true);
                         notes.set(fetched);
                         is_loading.set(false);
                     }
@@ -137,6 +139,7 @@ pub fn TimelineColumn(kind: TimelineKind) -> impl IntoView {
 
 #[component]
 pub fn NotificationsColumn() -> impl IntoView {
+    let stream = expect_context::<StreamStore>();
     let notification_store = expect_context::<NotificationStore>();
     let auth = expect_context::<AuthStore>();
     let toast = expect_context::<ToastStore>();
@@ -146,8 +149,9 @@ pub fn NotificationsColumn() -> impl IntoView {
     let filter = RwSignal::new("all");
 
     Effect::new(move |_| {
+        stream.refresh.track();
         if let Some(tok) = token.get() {
-            wasm_bindgen_futures::spawn_local(async move {
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
                 match crate::api::notifications::fetch_notifications(&tok, None).await {
                     Ok(fetched) => notifications.set(fetched),
                     Err(e) => web_sys::console::error_1(&e.to_string().into()),

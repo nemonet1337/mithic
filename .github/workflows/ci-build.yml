@@ -17,9 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - run: rustup show active-toolchain
       - run: cargo fmt --all --check
 
   clippy:
@@ -28,29 +26,38 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y clang mold
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p mithic-server -p shared -- -D warnings
+      - run: cargo clippy --locked -p mithic-server -p shared -- -D warnings
 
   test:
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y clang mold
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p mithic-server -p shared
+      - run: cargo test --locked -p mithic-server -p shared
+      - run: cargo test --locked -p mithic-server db::queries -- --ignored
+        env:
+          DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
 
   frontend:
     name: Frontend (WASM)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target wasm32-unknown-unknown -p frontend
+      - run: cargo check --locked --target wasm32-unknown-unknown -p frontend

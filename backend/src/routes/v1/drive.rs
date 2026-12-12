@@ -18,7 +18,7 @@ use sha2::Digest;
 use shared::MediaAttachment;
 
 use crate::dto::drive_file_to_attachment;
-use crate::ssrf::{max_fetch_bytes, read_body_limited, validate_public_url};
+use crate::ssrf::{max_fetch_bytes, read_body_limited};
 use crate::state::AppState;
 
 const ALLOWED_MIME_PREFIXES: &[&str] = &["image/", "video/", "audio/"];
@@ -253,27 +253,22 @@ pub async fn find(
 ) -> Result<Json<Vec<MediaAttachment>>> {
     let limit = request.limit.unwrap_or(10).min(100);
 
-    let mut sql = String::from(
-        "SELECT id, created_at, owner_id, name, mime_type, size, hash, url, thumbnail_url \
-         FROM drive_files WHERE owner_id = $1",
-    );
-    if request.name.is_some() {
-        sql.push_str(" AND name ILIKE '%' || $2 || '%'");
-    }
-    if request.mime_type.is_some() {
-        sql.push_str(" AND mime_type ILIKE '%' || $3 || '%'");
-    }
-    sql.push_str(" ORDER BY created_at DESC LIMIT $4");
-
-    // バインド順はプレースホルダ番号と 1 対 1 で対応させる
-    let rows: Vec<crate::db::queries::drive::DriveFileRow> = sqlx::query_as(&sql)
-        .bind(auth.user_id.to_string())
-        .bind(request.name.clone().unwrap_or_default())
-        .bind(request.mime_type.clone().unwrap_or_default())
-        .bind(limit as i64)
-        .fetch_all(state.db())
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let rows = sqlx::query_as::<_, crate::db::queries::drive::DriveFileRow>(concat!(
+        "SELECT ",
+        crate::db::queries::drive::drive_file_columns!(),
+        " FROM drive_files
+         WHERE owner_id = $1
+           AND ($2::text IS NULL OR name ILIKE '%' || $2 || '%')
+           AND ($3::text IS NULL OR mime_type ILIKE '%' || $3 || '%')
+         ORDER BY created_at DESC LIMIT $4"
+    ))
+    .bind(auth.user_id.to_string())
+    .bind(request.name)
+    .bind(request.mime_type)
+    .bind(limit as i64)
+    .fetch_all(state.db())
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let files: Vec<DriveFile> = rows
         .into_iter()
@@ -294,15 +289,13 @@ pub async fn upload_from_url(
     Extension(auth): Extension<AuthUser>,
     Json(request): Json<UploadFromUrlRequest>,
 ) -> Result<Json<MediaAttachment>> {
-    validate_public_url(&request.url)?;
-
-    let response = state
-        .http_client()
-        .get(&request.url)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to download: {e}")))?;
-
+    let response = crate::ssrf::public_get(
+        state.http_client(),
+        &request.url,
+        "*/*",
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
     if !response.status().is_success() {
         return Err(AppError::Internal(format!(
             "Download failed with status: {}",
@@ -388,6 +381,10 @@ pub async fn serve_upload(
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_DISPOSITION, disposition)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+        )
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(body)
         .map_err(|e| AppError::Internal(e.to_string()))?;

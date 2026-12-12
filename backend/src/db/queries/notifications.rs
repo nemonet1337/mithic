@@ -64,18 +64,48 @@ pub async fn create_notification(db: &Db, notif: &Notification) -> anyhow::Resul
     Ok(())
 }
 
+// Shared by history and push. A block denies access, a mute suppresses delivery.
+macro_rules! deliverable {
+    () => { concat!("NOT EXISTS (SELECT 1 FROM blocks WHERE
+             (blocker_id = $1 AND blocked_id = notifier_id) OR
+             (blocked_id = $1 AND blocker_id = notifier_id))
+           AND NOT EXISTS (SELECT 1 FROM mutes WHERE muter_id = $1 AND muted_id = notifier_id AND (expires_at IS NULL OR expires_at > now()))
+           AND (note_id IS NULL OR EXISTS (SELECT 1 FROM notes
+               WHERE notes.id = notifications.note_id AND ", super::visibility::readable!(), " AND ", super::visibility::unmuted!(), "))") };
+}
+
+pub(crate) async fn can_deliver(
+    db: &Db,
+    recipient: ActorId,
+    notification: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM notifications
+        WHERE user_id = $1 AND id = $2 AND ",
+        deliverable!(),
+        ")"
+    ))
+    .bind(recipient.to_string())
+    .bind(notification)
+    .fetch_one(db)
+    .await
+}
+
 pub async fn get_notifications(
     db: &Db,
     recipient_id: &ActorId,
     limit: usize,
 ) -> anyhow::Result<Vec<Notification>> {
-    let rows = sqlx::query_as::<_, NotificationRow>(
+    let rows = sqlx::query_as::<_, NotificationRow>(concat!(
         "SELECT id, created_at, notification_type, user_id, notifier_id, note_id, reaction, is_read
          FROM notifications
          WHERE user_id = $1
+           AND ",
+        deliverable!(),
+        "
          ORDER BY created_at DESC
-         LIMIT $2",
-    )
+         LIMIT $2"
+    ))
     .bind(recipient_id.to_string())
     .bind(limit as i64)
     .fetch_all(db)

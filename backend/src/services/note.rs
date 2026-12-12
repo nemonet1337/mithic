@@ -3,7 +3,7 @@
 //! 投稿作成を縦串で処理する:
 //! DB 保存 → カウンタ更新 → 通知生成 → ストリーム配信 → ActivityPub 配送キュー投入
 
-use crate::db::queries::{create_note, create_notification, get_actor_by_id, get_note_by_id};
+use crate::db::queries::{create_notification, get_actor_by_id, get_note_by_id};
 use crate::extract::extract_hashtags;
 use crate::extract::extract_local_mentions;
 use crate::models::actor::{Actor, ActorId};
@@ -12,10 +12,23 @@ use crate::models::notification::{Notification, NotificationType};
 use crate::{AppError, Result};
 use shared::{CreateNoteRequest, Note as NoteDto, Notification as NotifDto};
 
+use crate::db::queries::visibility::can_read;
 use crate::dto::{actor_to_user, note_to_dto_full};
 use crate::events::StreamBroadcast;
-use crate::routes::v1::common::parse_note_id;
+use crate::models::note::{NoteId, parse_note_id};
 use crate::state::AppState;
+
+pub(crate) async fn ensure_note_visible(
+    db: &crate::db::Db,
+    id: NoteId,
+    viewer: Option<ActorId>,
+) -> Result<()> {
+    if can_read(db, viewer, id).await? {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("Note is not visible".into()))
+    }
+}
 
 /// ノート本文の最大文字数
 const MAX_NOTE_CHARS: usize = 3000;
@@ -35,7 +48,7 @@ pub async fn create_note_service(
     let text = if request.text.trim().is_empty() {
         None
     } else {
-        Some(request.text.clone())
+        Some(request.text)
     };
 
     let poll_choices: Vec<String> = request
@@ -54,53 +67,29 @@ pub async fn create_note_service(
     }
 
     let mut note = Note::new(author_id, text, request.visibility);
-    note.cw = request.cw.clone();
-    note.file_ids = request.file_ids.clone();
+    note.cw = request.cw;
+    note.file_ids = request.file_ids;
     note.has_poll = has_poll;
     if let Some(text) = &note.text {
         note.tags = extract_hashtags(text);
     }
     if let Some(reply_id) = &request.reply_id {
-        note.reply_id = Some(parse_note_id(reply_id)?);
+        let id = parse_note_id(reply_id)?;
+        ensure_note_visible(state.db(), id, Some(author_id)).await?;
+        note.reply_id = Some(id);
     }
 
-    let created = create_note(state.db(), &note)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    if has_poll {
-        let choice_objs: Vec<serde_json::Value> = poll_choices
-            .into_iter()
-            .map(|text| serde_json::json!({ "text": text, "votes": 0 }))
-            .collect();
-        sqlx::query(
-            "INSERT INTO polls (id, note_id, created_at, multiple, choices)
-             VALUES ($1, $2, now(), false, $3)",
-        )
-        .bind(ulid::Ulid::generate().to_string())
-        .bind(created.id.to_string())
-        .bind(sqlx::types::Json(choice_objs))
-        .execute(state.db())
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    }
-
+    let created = crate::db::queries::notes::save_note(
+        state.db(),
+        &note,
+        has_poll.then_some((poll_choices, false)),
+    )
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     let author = get_actor_by_id(state.db(), &author_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Author not found".to_string()))?;
-
-    // 投稿数カウンタ更新 (レスポンスに不要 → バックグラウンド)
-    {
-        let db = state.db().clone();
-        let id = author_id.to_string();
-        tokio::spawn(async move {
-            let _ = sqlx::query("UPDATE users SET notes_count = notes_count + 1 WHERE id = $1")
-                .bind(id)
-                .execute(&db)
-                .await;
-        });
-    }
 
     let dto = note_to_dto_full(state, &created, actor_to_user(&author)).await;
 
@@ -116,11 +105,8 @@ pub async fn create_note_service(
     }
 
     // ストリーム配信 (specified/followers はタイムラインへ流さない)
-    if matches!(
-        created.visibility,
-        NoteVisibility::Public | NoteVisibility::Home
-    ) {
-        state.publish_stream(StreamBroadcast::Note(Box::new(dto.clone())));
+    if let Some(event) = StreamBroadcast::note(dto.clone()) {
+        state.publish_stream(event);
     }
 
     if created.visibility == NoteVisibility::Public {
@@ -136,7 +122,7 @@ pub async fn create_note_service(
             build_create_activity(state.config().instance_url.as_str(), &author, &created);
         let federation = state.federation_service().clone();
         let actor_id_str = author_id.to_string();
-        let author_clone = author.clone();
+        let author_clone = author;
         tokio::spawn(async move {
             // フォロワーへの配送
             if let Err(e) = federation
@@ -171,18 +157,13 @@ async fn spawn_note_notifications(state: AppState, author: Actor, created: Note,
 
     // メンション通知: ユニーク username を一括解決
     if let Some(ref text) = created.text {
-        let mentions = extract_local_mentions(text);
-        let mut names: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for m in &mentions {
-            let lower = m.username.to_lowercase();
-            if seen.insert(lower) {
-                names.push(m.username.clone());
-            }
-        }
-        if !names.is_empty() {
-            // 1 クエリで解決 (username_lower = ANY)
-            let lowered: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let mut lowered: Vec<_> = extract_local_mentions(text)
+            .into_iter()
+            .map(|m| m.username.to_lowercase())
+            .collect();
+        lowered.sort_unstable();
+        lowered.dedup();
+        if !lowered.is_empty() {
             let actors: Vec<Actor> =
                 match crate::db::queries::get_actors_by_username_lowers(state.db(), &lowered).await
                 {
@@ -214,6 +195,16 @@ pub async fn publish_notification(
     sender: Option<&Actor>,
     note: Option<NoteDto>,
 ) {
+    if let Some(id) = notif.note_id {
+        match can_read(state.db(), Some(notif.recipient_id), id).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("Skipping notification after access check failed: {e}");
+                return;
+            }
+        }
+    }
     if let Err(e) = create_notification(state.db(), notif).await {
         tracing::warn!("Failed to persist notification: {}", e);
         return;
@@ -229,10 +220,10 @@ pub async fn publish_notification(
         is_read: notif.is_read,
     };
 
-    state.publish_stream(StreamBroadcast::Notification {
-        user_id: notif.recipient_id.to_string(),
-        notification: Box::new(dto.clone()),
-    });
+    state.publish_stream(StreamBroadcast::notification(
+        notif.recipient_id,
+        dto.clone(),
+    ));
 
     // Web Push (background; optional if VAPID configured)
     let state = state.clone();
@@ -385,7 +376,12 @@ pub async fn deliver_reaction(
     reaction: &str,
     undo: bool,
 ) {
-    if reactor.private_key.is_none() {
+    if reactor.private_key.is_none()
+        || !matches!(
+            note.visibility,
+            NoteVisibility::Public | NoteVisibility::Home
+        )
+    {
         return;
     }
     let instance = state.config().instance_url.clone();

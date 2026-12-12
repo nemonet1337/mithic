@@ -18,7 +18,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/notes/{id}", get(ogp::note_ogp))
         .route("/profile/{username}", get(ogp::profile_ogp))
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| tracing::debug_span!("request", method = %req.method(), path = req.uri().path())))
         // CorsLayer は最外層。プリフライトが圧縮に吸われないようにする。
         .layer(cors)
         .with_state(state)

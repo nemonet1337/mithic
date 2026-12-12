@@ -70,6 +70,7 @@ where
 pub async fn run_delivery_worker(
     storage: RedisStorage<ActivityDelivery>,
     federation_service: FederationService,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     info!(
         "Delivery worker started (concurrency={}, max_retries={}, dlq={})",
@@ -85,7 +86,10 @@ pub async fn run_delivery_worker(
                 .backend(storage)
                 .build_fn(deliver_activity_job)
         })
-        .run()
+        .run_with_signal(async move {
+            let _ = shutdown.await;
+            Ok(())
+        })
         .await?;
 
     Ok(())

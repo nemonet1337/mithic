@@ -5,7 +5,9 @@ use sqlx::FromRow;
 use std::str::FromStr;
 
 /// users テーブルの取得カラム。`FromRow` は名前で対応づけるので並び順は問わない。
-pub(crate) const ACTOR_COLUMNS: &str = "
+macro_rules! actor_columns {
+    () => {
+        "
     id, created_at, updated_at, username, username_lower, name, bio,
     followers_count, following_count, notes_count,
     avatar_url, banner_url,
@@ -15,7 +17,10 @@ pub(crate) const ACTOR_COLUMNS: &str = "
     host, inbox, shared_inbox, featured,
     uri, public_key, private_key, token, password_hash, email,
     totp_secret, totp_verified
-";
+"
+    };
+}
+pub(crate) use actor_columns;
 
 #[derive(Debug, FromRow)]
 pub(crate) struct ActorRow {
@@ -109,7 +114,7 @@ fn rows_to_actors(rows: Vec<ActorRow>) -> anyhow::Result<Vec<Actor>> {
 }
 
 pub async fn create_actor(db: &Db, actor: &Actor) -> anyhow::Result<Actor> {
-    let row = sqlx::query_as::<_, ActorRow>(&format!(
+    let row = sqlx::query_as::<_, ActorRow>(concat!(
         "INSERT INTO users (
             id, created_at, updated_at, username, username_lower, name, bio,
             followers_count, following_count, notes_count,
@@ -131,7 +136,8 @@ pub async fn create_actor(db: &Db, actor: &Actor) -> anyhow::Result<Actor> {
             $28, $29, $30, $31, $32, $33,
             $34, $35
         )
-        RETURNING {ACTOR_COLUMNS}"
+        RETURNING ",
+        actor_columns!(),
     ))
     .bind(actor.id.to_string())
     .bind(actor.created_at)
@@ -175,19 +181,24 @@ pub async fn create_actor(db: &Db, actor: &Actor) -> anyhow::Result<Actor> {
 }
 
 pub async fn get_actor_by_id(db: &Db, id: &ActorId) -> anyhow::Result<Option<Actor>> {
-    let row =
-        sqlx::query_as::<_, ActorRow>(&format!("SELECT {ACTOR_COLUMNS} FROM users WHERE id = $1"))
-            .bind(id.to_string())
-            .fetch_optional(db)
-            .await?;
+    let row = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users WHERE id = $1"
+    ))
+    .bind(id.to_string())
+    .fetch_optional(db)
+    .await?;
 
     row.map(Actor::try_from).transpose()
 }
 
 /// URI が一致するアクターを 1 件返す (リモートアクター解決の共通実装)
 pub async fn get_actor_by_uri(db: &Db, uri: &str) -> anyhow::Result<Option<Actor>> {
-    let row = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users WHERE uri = $1 LIMIT 1"
+    let row = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users WHERE uri = $1 LIMIT 1"
     ))
     .bind(uri)
     .fetch_optional(db)
@@ -200,8 +211,10 @@ pub async fn get_actors_by_ids(db: &Db, ids: &[String]) -> anyhow::Result<Vec<Ac
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users WHERE id = ANY($1)"
+    let rows = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(db)
@@ -212,8 +225,10 @@ pub async fn get_actors_by_ids(db: &Db, ids: &[String]) -> anyhow::Result<Vec<Ac
 
 pub async fn get_actor_by_username(db: &Db, username: &str) -> anyhow::Result<Option<Actor>> {
     let username_lower = username.to_lowercase();
-    let row = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users WHERE username_lower = $1 AND host IS NULL LIMIT 1"
+    let row = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users WHERE username_lower = $1 AND host IS NULL LIMIT 1"
     ))
     .bind(username_lower)
     .fetch_optional(db)
@@ -227,8 +242,10 @@ pub async fn get_actor_by_username_or_email(
     username_or_email: &str,
 ) -> anyhow::Result<Option<Actor>> {
     let identifier_lower = username_or_email.to_lowercase();
-    let row = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users
+    let row = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users
          WHERE (username_lower = $1 OR email = $1) AND host IS NULL LIMIT 1"
     ))
     .bind(identifier_lower)
@@ -246,8 +263,10 @@ pub async fn get_actors_by_username_lowers(
     if username_lowers.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users
+    let rows = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users
          WHERE username_lower = ANY($1) AND host IS NULL"
     ))
     .bind(username_lowers)

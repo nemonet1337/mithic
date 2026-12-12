@@ -94,3 +94,8 @@ impl Note {
         }
     }
 }
+
+pub(crate) fn parse_note_id(raw: &str) -> crate::Result<NoteId> {
+    raw.parse::<NoteId>()
+        .map_err(|_| crate::AppError::Validation("Invalid note id".to_string()))
+}
