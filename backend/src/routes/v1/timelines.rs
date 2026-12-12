@@ -42,32 +42,35 @@ pub async fn timeline_home(
 pub async fn timeline_local(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth: Option<Extension<AuthUser>>,
     Query(paging): Query<PagingQuery>,
 ) -> Result<Response> {
-    let limit = paging.limit.unwrap_or(20).min(100);
-    let since_id = parse_optional_note_id(&paging.since_id)?;
-    let until_id = parse_optional_note_id(&paging.until_id)?;
-
-    let dtos = load_public_timeline(&state, "local", limit, since_id, until_id).await?;
-    // 先頭ページのみ HTTP キャッシュ
-    if since_id.is_none() && until_id.is_none() {
-        Ok(json_with_cache(&headers, dtos, CC_TIMELINE))
-    } else {
-        Ok(axum::Json(dtos).into_response())
-    }
+    public_timeline(&state, "local", headers, auth, paging).await
 }
 
 pub async fn timeline_global(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth: Option<Extension<AuthUser>>,
     Query(paging): Query<PagingQuery>,
+) -> Result<Response> {
+    public_timeline(&state, "global", headers, auth, paging).await
+}
+
+async fn public_timeline(
+    state: &AppState,
+    kind: &str,
+    headers: HeaderMap,
+    auth: Option<Extension<AuthUser>>,
+    paging: PagingQuery,
 ) -> Result<Response> {
     let limit = paging.limit.unwrap_or(20).min(100);
     let since_id = parse_optional_note_id(&paging.since_id)?;
     let until_id = parse_optional_note_id(&paging.until_id)?;
-
-    let dtos = load_public_timeline(&state, "global", limit, since_id, until_id).await?;
-    if since_id.is_none() && until_id.is_none() {
+    let mut dtos = load_public_timeline(state, kind, limit, since_id, until_id).await?;
+    let viewer = auth.map(|a| a.user_id);
+    crate::db::queries::visibility::filter_feed(state.db(), viewer, &mut dtos).await?;
+    if viewer.is_none() && since_id.is_none() && until_id.is_none() {
         Ok(json_with_cache(&headers, dtos, CC_TIMELINE))
     } else {
         Ok(axum::Json(dtos).into_response())
@@ -106,12 +109,13 @@ async fn load_public_timeline(
 
 pub async fn timeline_hashtag(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(tag): Path<String>,
     Query(paging): Query<PagingQuery>,
 ) -> Result<axum::Json<Vec<NoteDto>>> {
     let limit = paging.limit.unwrap_or(20).min(100);
     let tag = tag.trim_start_matches('#').to_string();
-    let rows = get_notes_by_tag(state.db(), &tag, limit)
+    let rows = get_notes_by_tag(state.db(), &tag, auth.map(|a| a.user_id), limit)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(axum::Json(rows_to_dtos(&state, rows).await))

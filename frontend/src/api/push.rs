@@ -1,35 +1,30 @@
 //! Web Push subscription API
 
 use super::client::{ApiError, request};
+#[cfg(target_arch = "wasm32")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PushKeys {
-    pub p256dh: String,
-    pub auth: String,
+struct PushKeys {
+    p256dh: String,
+    auth: String,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PushSubscriptionBody {
-    pub endpoint: String,
-    pub keys: PushKeys,
+struct PushSubscriptionBody {
+    endpoint: String,
+    keys: PushKeys,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PushSubscriptionResponse {
-    pub endpoint: String,
-    pub keys: PushKeys,
-    pub created_at: String,
-}
-
-pub async fn subscribe(
-    token: &str,
-    body: &PushSubscriptionBody,
-) -> Result<PushSubscriptionResponse, ApiError> {
-    request("POST", "push/subscription", Some(token), Some(body)).await
+#[cfg(target_arch = "wasm32")]
+async fn subscribe(token: &str, body: &PushSubscriptionBody) -> Result<(), ApiError> {
+    request::<serde::de::IgnoredAny, _>("POST", "push/subscription", Some(token), Some(body))
+        .await
+        .map(|_| ())
 }
 
 pub async fn unsubscribe(token: &str) -> Result<(), ApiError> {
@@ -38,6 +33,7 @@ pub async fn unsubscribe(token: &str) -> Result<(), ApiError> {
         .map(|_| ())
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstanceMeta {
@@ -45,7 +41,8 @@ struct InstanceMeta {
     vapid_public_key: Option<String>,
 }
 
-pub async fn fetch_vapid_public_key() -> Result<Option<String>, ApiError> {
+#[cfg(target_arch = "wasm32")]
+async fn fetch_vapid_public_key() -> Result<Option<String>, ApiError> {
     let info: InstanceMeta = request("GET", "instance", None, None::<&()>).await?;
     Ok(info.vapid_public_key)
 }

@@ -55,6 +55,8 @@ pub struct Claims {
     pub sub: String,
     pub exp: usize,
     pub typ: String,
+    #[serde(default)]
+    pub jti: Option<String>,
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -80,12 +82,18 @@ pub fn generate_jwt(user_id: &str, jwt_secret: &str, expiry_hours: i64) -> Resul
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AppError::Internal("Time went backwards".to_string()))?
         .as_secs() as usize;
-    let exp = now + (expiry_hours as usize * 3600);
+    let exp = usize::try_from(expiry_hours)
+        .ok()
+        .filter(|hours| *hours > 0)
+        .and_then(|hours| hours.checked_mul(3600))
+        .and_then(|seconds| now.checked_add(seconds))
+        .ok_or_else(|| AppError::Internal("Invalid JWT expiry".into()))?;
 
     let claims = Claims {
         sub: user_id.to_string(),
         exp,
         typ: "access".to_string(),
+        jti: Some(ulid::Ulid::generate().to_string()),
     };
 
     let token = encode(
@@ -117,4 +125,17 @@ pub fn verify_jwt(token: &str, jwt_secret: &str) -> Result<Claims> {
     }
 
     Ok(token_data.claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_tokens_are_unique_and_expiry_is_checked() {
+        let first = generate_jwt("a", "secret", 1).unwrap();
+        assert_ne!(first, generate_jwt("a", "secret", 1).unwrap());
+        assert!(verify_jwt(&first, "secret").unwrap().jti.is_some());
+        assert!(generate_jwt("a", "secret", -1).is_err());
+        assert!(generate_jwt("a", "secret", i64::MAX).is_err());
+    }
 }

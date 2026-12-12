@@ -16,12 +16,14 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::db::cache;
+use crate::db::queries::visibility::can_read;
 use crate::db::queries::{
-    add_reaction, block_user, create_actor, create_note, delete_note, follow_user,
-    get_actor_by_uri, get_actor_by_username, get_note_by_id, get_note_by_uri, is_following,
-    remove_all_reactions_by_actor, unfollow_user,
+    add_reaction, block_user, create_actor, delete_note, follow_user, get_actor_by_uri,
+    get_actor_by_username, get_note_by_id, get_note_by_uri, remove_all_reactions_by_actor,
+    unfollow_user,
 };
 use crate::events::StreamBroadcast;
+use crate::federation::audience;
 use crate::models::actor::{Actor, ProfileField};
 use crate::models::note::{Note, NoteVisibility};
 use crate::models::notification::Notification;
@@ -409,6 +411,9 @@ async fn resolve_remote_actor(state: &AppState, actor_uri: &str) -> Result<Actor
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
     {
+        if actor.is_local() || actor.is_suspended {
+            return Err(AppError::Forbidden("Remote actor unavailable".into()));
+        }
         return Ok(actor);
     }
 
@@ -619,6 +624,9 @@ async fn handle_like(
     };
 
     let remote_actor = resolve_remote_actor(state, remote_actor_uri).await?;
+    if !can_read(state.db(), Some(remote_actor.id), note.id).await? {
+        return Ok(StatusCode::ACCEPTED);
+    }
     let reaction = extract_reaction(activity);
 
     if let Some(tags) = activity.get("tag") {
@@ -678,6 +686,12 @@ async fn handle_create(
         .and_then(|v| v.as_str())
         .unwrap_or("Note");
 
+    if let Some(attributed) = object.get("attributedTo")
+        && object_id(attributed) != Some(remote_actor_uri)
+    {
+        return Err(AppError::Forbidden("Mismatched object author".into()));
+    }
+
     // 投票: name のみの Note (inReplyTo = Question/Note)
     if object_type == "Note"
         && let Some(choice_name) = object.get("name").and_then(|v| v.as_str())
@@ -691,7 +705,7 @@ async fn handle_create(
     }
 
     if object_type == "Question" {
-        return handle_question_create(state, remote_actor_uri, object).await;
+        return handle_question_create(state, remote_actor_uri, activity, object).await;
     }
 
     if object_type != "Note" {
@@ -739,6 +753,8 @@ async fn handle_create(
     let mut is_quote = false;
     if let Some(ref q) = quote_uri
         && let Some(n) = resolve_note(state, q).await?
+        && matches!(n.visibility, NoteVisibility::Public | NoteVisibility::Home)
+        && can_read(state.db(), Some(remote_actor.id), n.id).await?
     {
         renote_id = Some(n.id);
         is_quote = content.as_ref().is_some_and(|t| !t.trim().is_empty());
@@ -747,6 +763,7 @@ async fn handle_create(
     let mut reply_id = None;
     if let Some(ref r) = reply_uri
         && let Some(n) = resolve_note(state, r).await?
+        && can_read(state.db(), Some(remote_actor.id), n.id).await?
     {
         reply_id = Some(n.id);
     }
@@ -783,7 +800,10 @@ async fn handle_create(
         cache_emoji_tags(state, tags, remote_actor.host.as_deref()).await;
     }
 
-    let mut note = Note::new(remote_actor.id, content, NoteVisibility::Public);
+    let mut note = Note::new(remote_actor.id, content, NoteVisibility::Specified);
+    audience::apply(state.db(), &mut note, activity, object, remote_actor_uri)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     note.uri = Some(note_uri.to_string());
     note.cw = cw;
     note.reply_id = reply_id;
@@ -809,9 +829,12 @@ async fn handle_create(
             .collect();
     }
 
-    let created = create_note(state.db(), &note)
+    let Some(created) = crate::db::queries::notes::insert_once(state.db(), &note, None)
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    else {
+        return Ok(StatusCode::ACCEPTED);
+    };
 
     // 通知
     if let Some(parent_id) = created.reply_id
@@ -867,26 +890,39 @@ async fn handle_announce(
     if let Some(ref uri) = activity_id
         && get_note_by_uri(state.db(), uri)
             .await
-            .ok()
-            .flatten()
+            .map_err(|e| AppError::Internal(e.to_string()))?
             .is_some()
     {
         return Ok(StatusCode::ACCEPTED);
     }
 
-    let mut renote = Note::new(remote_actor.id, None, NoteVisibility::Public);
+    if !matches!(
+        target.visibility,
+        NoteVisibility::Public | NoteVisibility::Home
+    ) || !can_read(state.db(), Some(remote_actor.id), target.id).await?
+    {
+        return Ok(StatusCode::ACCEPTED);
+    }
+    let mut renote = Note::new(remote_actor.id, None, NoteVisibility::Specified);
+    audience::apply(
+        state.db(),
+        &mut renote,
+        activity,
+        activity,
+        remote_actor_uri,
+    )
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
     renote.renote_id = Some(target.id);
     renote.uri = activity_id;
     renote.host = remote_actor.host.clone();
 
-    let created = create_note(state.db(), &renote)
+    let Some(created) = crate::db::queries::notes::insert_once(state.db(), &renote, None)
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let _ = sqlx::query("UPDATE notes SET renote_count = renote_count + 1 WHERE id = $1")
-        .bind(target.id.to_string())
-        .execute(state.db())
-        .await;
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    else {
+        return Ok(StatusCode::ACCEPTED);
+    };
 
     if target.actor_id != remote_actor.id {
         let notif = Notification::new(
@@ -905,6 +941,7 @@ async fn handle_announce(
 async fn handle_question_create(
     state: &AppState,
     remote_actor_uri: &str,
+    activity: &Value,
     object: &Value,
 ) -> Result<StatusCode> {
     let note_uri = object
@@ -926,9 +963,11 @@ async fn handle_question_create(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let mut note = Note::new(remote_actor.id, content, NoteVisibility::Public);
+    let mut note = Note::new(remote_actor.id, content, NoteVisibility::Specified);
+    audience::apply(state.db(), &mut note, activity, object, remote_actor_uri)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     note.uri = Some(note_uri.to_string());
-    note.has_poll = true;
     note.host = remote_actor.host.clone();
 
     // 選択肢を poll テーブルへ (oneOf / anyOf)
@@ -943,28 +982,13 @@ async fn handle_question_create(
         })
         .unwrap_or_default();
 
-    let created = create_note(state.db(), &note)
+    note.has_poll = !choices.is_empty();
+    let poll = note
+        .has_poll
+        .then_some((choices, object.get("anyOf").is_some()));
+    crate::db::queries::notes::insert_once(state.db(), &note, poll)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    if !choices.is_empty() {
-        let choice_objs: Vec<serde_json::Value> = choices
-            .into_iter()
-            .map(|name| json!({ "text": name, "votes": 0 }))
-            .collect();
-        let multiple = object.get("anyOf").is_some();
-        sqlx::query(
-            "INSERT INTO polls (id, note_id, created_at, multiple, choices)
-             VALUES ($1, $2, now(), $3, $4)",
-        )
-        .bind(ulid::Ulid::generate().to_string())
-        .bind(created.id.to_string())
-        .bind(multiple)
-        .bind(sqlx::types::Json(choice_objs))
-        .execute(state.db())
-        .await
-        .ok();
-    }
 
     Ok(StatusCode::ACCEPTED)
 }
@@ -990,6 +1014,9 @@ async fn handle_poll_vote(
 
     let remote_actor = resolve_remote_actor(state, remote_actor_uri).await?;
 
+    if !can_read(state.db(), Some(remote_actor.id), note.id).await? {
+        return Ok(StatusCode::ACCEPTED);
+    }
     // poll の choices から index を解決
     #[derive(sqlx::FromRow)]
     struct PollRow {
@@ -1053,23 +1080,26 @@ async fn handle_follow(
     let remote_actor = resolve_remote_actor(state, remote_actor_uri).await?;
 
     let accepted = !local_actor.is_locked;
-    follow_user(state.db(), &remote_actor.id, &local_actor.id, accepted)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let notif = if accepted {
-        Notification::follow(local_actor.id, remote_actor.id)
-    } else {
-        Notification::new(
-            crate::models::notification::NotificationType::FollowRequest,
-            local_actor.id,
-            Some(remote_actor.id),
-            None,
-        )
-    };
-    publish_notification(state, &notif, Some(&remote_actor), None).await;
-
-    if !accepted {
+    let changed = follow_user(state.db(), &remote_actor.id, &local_actor.id, accepted).await?;
+    if changed {
+        let notif = if accepted {
+            Notification::follow(local_actor.id, remote_actor.id)
+        } else {
+            Notification::new(
+                crate::models::notification::NotificationType::FollowRequest,
+                local_actor.id,
+                Some(remote_actor.id),
+                None,
+            )
+        };
+        publish_notification(state, &notif, Some(&remote_actor), None).await;
+    }
+    if !accepted
+        || (!changed
+            && !crate::db::queries::is_following(state.db(), &remote_actor.id, &local_actor.id)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?)
+    {
         return Ok(StatusCode::ACCEPTED);
     }
 
@@ -1102,6 +1132,12 @@ async fn handle_undo(
     // object が文字列 (Like activity URI 等) の場合は Like 取消として処理を試行
     if object.is_string() {
         return Ok(StatusCode::ACCEPTED);
+    }
+
+    if let Some(actor) = object.get("actor")
+        && object_id(actor) != Some(remote_actor_uri)
+    {
+        return Err(AppError::Forbidden("Mismatched Undo actor".into()));
     }
 
     let object_type = object
@@ -1174,19 +1210,8 @@ async fn handle_delete(
             delete_note(state.db(), &note.id)
                 .await
                 .map_err(|e| AppError::Internal(e.to_string()))?;
-            let _ = cache::delete(state.redis(), &format!("note:{}", note.id)).await;
-            state.publish_stream(StreamBroadcast::NoteDeleted {
-                id: note.id.to_string(),
-            });
-            sqlx::query(
-                "UPDATE users
-                 SET notes_count = GREATEST(notes_count - 1, 0)
-                 WHERE id = $1",
-            )
-            .bind(remote_actor.id.to_string())
-            .execute(state.db())
-            .await
-            .ok();
+            let _ = cache::delete(state.redis(), &format!("note:v2:{}", note.id)).await;
+            state.publish_stream(StreamBroadcast::deleted(&note));
         }
         return Ok(StatusCode::ACCEPTED);
     }
@@ -1238,6 +1263,10 @@ async fn handle_update(
             if note.actor_id != remote_actor.id {
                 return Ok(StatusCode::ACCEPTED);
             }
+            let mut note = note;
+            audience::apply(state.db(), &mut note, activity, object, remote_actor_uri)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
             let text = object_text(object);
             let cw = object
                 .get("summary")
@@ -1271,17 +1300,19 @@ async fn handle_update(
                 cache_emoji_tags(state, tags, remote_actor.host.as_deref()).await;
             }
             sqlx::query(
-                "UPDATE notes SET text = $2, cw = $3, tags = $4, emojis = $5 WHERE id = $1",
+                "UPDATE notes SET text = $2, cw = $3, tags = $4, emojis = $5, visibility = $6, visible_user_ids = $7 WHERE id = $1 AND actor_id = $8",
             )
             .bind(note.id.to_string())
             .bind(text)
             .bind(cw)
             .bind(tags)
             .bind(emojis)
-            .execute(state.db())
-            .await
-            .ok();
-            let _ = cache::delete(state.redis(), &format!("note:{}", note.id)).await;
+            .bind(crate::models::note::visibility_str(note.visibility))
+            .bind(note.visible_user_ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .bind(remote_actor.id.to_string())
+            .execute(state.db()).await?;
+            cache::invalidate_public_timelines(state.redis()).await;
+            let _ = cache::delete(state.redis(), &format!("note:v2:{}", note.id)).await;
         }
         "Person" | "Service" | "Application" => {
             let Some(id) = object.get("id").and_then(|v| v.as_str()) else {
@@ -1391,23 +1422,7 @@ async fn handle_accept(
         return Ok(StatusCode::ACCEPTED);
     };
     let remote_actor = resolve_remote_actor(state, remote_actor_uri).await?;
-    if !is_following(state.db(), &local.id, &remote_actor.id)
-        .await
-        .unwrap_or(false)
-        && let Err(e) = follow_user(state.db(), &local.id, &remote_actor.id, false).await
-    {
-        warn!("Accept Follow: create follow failed: {e}");
-        return Ok(StatusCode::ACCEPTED);
-    }
-    sqlx::query(
-        "UPDATE follows SET is_accepted = true
-         WHERE follower_id = $1 AND followee_id = $2",
-    )
-    .bind(local.id.to_string())
-    .bind(remote_actor.id.to_string())
-    .execute(state.db())
-    .await
-    .ok();
+    crate::db::queries::follows::accept_request(state.db(), local.id, remote_actor.id).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1426,13 +1441,13 @@ async fn handle_reject(
         return Ok(StatusCode::ACCEPTED);
     };
     let remote_actor = resolve_remote_actor(state, remote_actor_uri).await?;
-    if is_following(state.db(), &local.id, &remote_actor.id)
-        .await
-        .unwrap_or(false)
-        && let Err(e) = unfollow_user(state.db(), &local.id, &remote_actor.id).await
-    {
-        warn!("Reject Follow: unfollow failed: {e}");
-    }
+    sqlx::query(
+        "DELETE FROM follows WHERE follower_id = $1 AND followee_id = $2 AND NOT is_accepted",
+    )
+    .bind(local.id.to_string())
+    .bind(remote_actor.id.to_string())
+    .execute(state.db())
+    .await?;
     Ok(StatusCode::ACCEPTED)
 }
 

@@ -1,7 +1,7 @@
 //! `/api/v1/streaming` WebSocket
 //!
 //! ワイヤフォーマットは `shared::StreamEvent`:
-//! `{ "type": "note"|"notification", "body": ... }`
+//! `{ "type": "note"|"notification"|"noteDeleted", "body": ... }`
 
 use axum::{
     extract::{
@@ -17,9 +17,10 @@ use tracing::{debug, warn};
 use crate::AppError;
 use crate::models::actor::ActorId;
 
-use crate::events::StreamBroadcast;
+use crate::db::queries::visibility::stream_access;
 use crate::middleware::resolve_bearer;
 use crate::state::AppState;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {
@@ -37,10 +38,13 @@ pub async fn streaming_handler(
     let auth = resolve_bearer(&state, &token).await?;
     let user_id = auth.user_id;
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user_id)))
+    Ok(ws
+        .max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state, user_id, token)))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId) {
+async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId, token: String) {
     let user_id_str = user_id.to_string();
     debug!("Streaming connection opened for {user_id_str}");
 
@@ -51,36 +55,26 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId)
         tokio::select! {
             bus_msg = bus_rx.recv() => {
                 match bus_msg {
-                    Ok(StreamBroadcast::Note(note)) => {
-                        let Ok(payload) = serde_json::to_string(&StreamEvent::Note(note)) else {
-                            continue;
-                        };
-                        if socket.send(Message::Text(payload.into())).await.is_err() {
+                    Ok(event) => {
+                        let Some(frame) = event.for_viewer(user_id) else { continue };
+                        if crate::auth::verify_jwt(&token, &state.config().jwt_secret).is_err() {
                             break;
                         }
-                    }
-                    Ok(StreamBroadcast::Notification { user_id: target, notification }) => {
-                        if target != user_id_str {
-                            continue;
+                        let access = frame_access(&state, &event, frame, &user_id_str, &token).await;
+                        match access {
+                            Ok(Some(true)) => {}
+                            Ok(Some(false)) => continue,
+                            Ok(None) => break,
+                            Err(e) => {
+                                warn!("Stream access check failed: {e}");
+                                break;
+                            }
                         }
-                        let Ok(payload) =
-                            serde_json::to_string(&StreamEvent::Notification(notification))
-                        else {
-                            continue;
-                        };
-                        if socket.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(StreamBroadcast::NoteDeleted { id }) => {
-                        let Ok(payload) =
-                            serde_json::to_string(&StreamEvent::NoteDeleted { id })
-                        else {
+                        let Ok(payload) = event.payload() else {
+                            warn!("Failed to encode stream event");
                             continue;
                         };
-                        if socket.send(Message::Text(payload.into())).await.is_err() {
-                            break;
-                        }
+                        if !send(&mut socket, Message::Text(payload)).await { break; }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         warn!("Stream bus lagged by {n} messages for {user_id_str}");
@@ -91,7 +85,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId)
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Ping(data))) => {
-                        if socket.send(Message::Pong(data)).await.is_err() {
+                        if !send(&mut socket, Message::Pong(data)).await {
                             break;
                         }
                     }
@@ -104,4 +98,34 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId)
     }
 
     debug!("Streaming connection closed for {user_id_str}");
+}
+
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn frame_access(
+    state: &AppState,
+    event: &crate::events::StreamBroadcast,
+    frame: &StreamEvent,
+    viewer: &str,
+    token: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    let (note, sender) = match frame {
+        StreamEvent::Note(n) => (Some(n.as_ref()), None),
+        StreamEvent::Notification(n) => (n.note.as_ref(), n.sender.as_ref().map(|a| a.id.as_str())),
+        StreamEvent::NoteDeleted { .. } => {
+            return match &event.deleted_audience {
+                Some(audience) => audience.allowed(state.db(), viewer, token).await,
+                None => Ok(Some(false)),
+            };
+        }
+    };
+    let ids: Vec<_> = std::iter::successors(note, |n| n.renote.as_deref())
+        .map(|n| n.id.as_str())
+        .collect();
+    stream_access(state.db(), viewer, token, &ids, sender).await
 }

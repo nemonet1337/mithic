@@ -44,7 +44,7 @@ pub async fn list_notifications(
         .collect();
     let note_rows = get_notes_with_authors_by_ids(state.db(), &note_ids)
         .await
-        .unwrap_or_default();
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     let note_dtos = notes_to_dtos(&state, &note_rows, Some(&auth.user_id.to_string())).await;
     let note_map: std::collections::HashMap<_, _> = note_dtos
         .into_iter()

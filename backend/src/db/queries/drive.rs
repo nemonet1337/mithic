@@ -5,9 +5,14 @@ use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
 /// drive_files の取得カラム。`map_row_to_file` はこの行 1 件を `DriveFile` に変換する。
-pub(crate) const DRIVE_FILE_COLUMNS: &str = "
+macro_rules! drive_file_columns {
+    () => {
+        "
     id, created_at, owner_id, name, mime_type, size, hash, url, thumbnail_url
-";
+"
+    };
+}
+pub(crate) use drive_file_columns;
 
 #[derive(Debug, FromRow)]
 pub(crate) struct DriveFileRow {
@@ -87,8 +92,10 @@ pub async fn create_drive_file(db: &Db, file: &DriveFile) -> anyhow::Result<()> 
 }
 
 pub async fn get_drive_file(db: &Db, id: &FileId) -> anyhow::Result<Option<DriveFile>> {
-    let row = sqlx::query_as::<_, DriveFileRow>(&format!(
-        "SELECT {DRIVE_FILE_COLUMNS} FROM drive_files WHERE id = $1"
+    let row = sqlx::query_as::<_, DriveFileRow>(concat!(
+        "SELECT ",
+        drive_file_columns!(),
+        " FROM drive_files WHERE id = $1"
     ))
     .bind(id.to_string())
     .fetch_optional(db)
@@ -101,8 +108,10 @@ pub async fn get_drive_files_by_ids(db: &Db, ids: &[String]) -> anyhow::Result<V
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query_as::<_, DriveFileRow>(&format!(
-        "SELECT {DRIVE_FILE_COLUMNS} FROM drive_files WHERE id = ANY($1)"
+    let rows = sqlx::query_as::<_, DriveFileRow>(concat!(
+        "SELECT ",
+        drive_file_columns!(),
+        " FROM drive_files WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(db)
@@ -116,8 +125,10 @@ pub async fn get_user_drive_files(
     owner_id: &ActorId,
     limit: usize,
 ) -> anyhow::Result<Vec<DriveFile>> {
-    let rows = sqlx::query_as::<_, DriveFileRow>(&format!(
-        "SELECT {DRIVE_FILE_COLUMNS} FROM drive_files
+    let rows = sqlx::query_as::<_, DriveFileRow>(concat!(
+        "SELECT ",
+        drive_file_columns!(),
+        " FROM drive_files
          WHERE owner_id = $1
          ORDER BY created_at DESC
          LIMIT $2"
@@ -139,8 +150,10 @@ pub async fn delete_drive_file(db: &Db, id: &FileId) -> anyhow::Result<()> {
 }
 
 pub async fn get_drive_file_by_hash(db: &Db, hash: &str) -> anyhow::Result<Option<DriveFile>> {
-    let row = sqlx::query_as::<_, DriveFileRow>(&format!(
-        "SELECT {DRIVE_FILE_COLUMNS} FROM drive_files WHERE hash = $1 LIMIT 1"
+    let row = sqlx::query_as::<_, DriveFileRow>(concat!(
+        "SELECT ",
+        drive_file_columns!(),
+        " FROM drive_files WHERE hash = $1 LIMIT 1"
     ))
     .bind(hash)
     .fetch_optional(db)

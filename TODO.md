@@ -97,10 +97,10 @@
 | 項目 | 現状 | 不足 |
 |------|------|------|
 | **AP Delete / Update / Accept / Reject / Block** | inbox で永続化 | リモート Delete は所有ノート削除 / Person は suspend。Update は Note・プロフィール。Accept/Reject は Follow のみ。Block は相互フォロー解除 + block 辺。object が URI のみの Accept/Update は未解決（fetch しない） |
-| **AP fetch_remote_actor** | 実装あり。コメントに Phase F3 残り | SSRF 統一・キャッシュ・鍵取り回しの整理が甘い可能性 |
+| **AP fetch_remote_actor** | 実装あり。コメントに Phase F3 残り | DNS と転送先を検証。鍵ローテーション時のキャッシュと複数鍵対応を確認する |
 | **ノート作成時の poll** | 作成時に poll テーブルへ書き、`note.poll` を返す。投票は `POST /notes/{id}/vote` | 複数選択・期限は未対応 |
 | **ピン留め** | バックエンド pin/unpin API + メニューから POST | プロフィールでのピン表示・解除 UI は未確認 |
-| **ブロック / ミュート UI** | プロフィールページのブロック/ミュートボタン + 確認ダイアログ。設定「プライバシー」に一覧と解除 | ブロックした相手のタイムライン除外（バックエンド側のフィルタ）は未実装 |
+| **ブロック / ミュート UI** | プロフィールページのブロック/ミュートボタン + 確認ダイアログ。設定「プライバシー」に一覧と解除 | タイムライン表示の除外を実装。除外後のページ補充とブラウザでの切替確認が残る |
 | **ドライブ「添付ノート」** | `GET .../files/{id}/notes` | **常に空配列**（逆引き未実装） |
 | **Admin UI** | ルートはある | 画面は「管理機能は準備中」 |
 | **DM** | **廃止** | ルート・ナビ・画面を削除済み。API も無し |
@@ -108,7 +108,7 @@
 | **フロント i18n** | なし（ハードコード日本語寄り） | leptos_i18n 等未導入 |
 | **バックエンド locale middleware** | 削除済み | エラーは `DEFAULT_LOCALE` 固定。`Accept-Language` 未使用 |
 | **DTO enrich** | 添付 `IN` / リノート著者 JOIN / 閲覧者リアクション一括。通知一覧も sender+note バッチ | 公開 TL JSON キャッシュと併用。マルチインスタンスは未着手 |
-| **ストリーミング規模** | 全接続へ broadcast | 接続増時の per-user チャネル未着手 |
+| **ストリーミング規模** | プロセス内 broadcast、送信前に接続ごとに認可 | Lagged 復旧・接続数別の負荷試験・per-user チャネル検討 |
 | **Web Push 実機検証** | 実装済み | 本環境での E2E（VAPID 発行〜ブラウザ通知）は未確認 |
 | **サムネ実機検証** | 実装済み | 壊れた画像・巨大画像・透過・アニメ GIF の挙動は未確認 |
 | **アイコン資産** | SW が `/icon-192.png` を参照 | public に無いと通知アイコン欠ける |
@@ -140,7 +140,7 @@
 - [ ] 自動テスト: API 結合・AP 連合・WASM E2E がほぼ無い（`http_sig` 単体はあり）
 - [ ] メトリクス / Prometheus（依存は落としたまま）
 - [ ] 本番向け監視・バックアップ手順ドキュメント
-- [x] MSRV / toolchain 文書の実態合わせ（`rust-version` 1.88。jsonwebtoken 11 が要求）
+- [x] MSRV / toolchain 文書の実態合わせ（`rust-version` 1.94。SQLx 0.9 が要求。検証ツールチェーンは 1.99.0）
 - [x] ノート検索は Redis の global TL が全件入っているときそこを先に見て、home とキャッシュ外だけ PostgreSQL (ILIKE)。Meilisearch / Elasticsearch は入れない。
 - [ ] 水平スケール時のストリーム: 現状 process-local broadcast のみ（複数 `mithic-server` では WS が共有されない）
 - [x] Docker: `mithic-server` のコンパイル落ち修正。BuildKit cache を backend/frontend で分離、mold + cargo-chef バイナリ、コンテナ内 LTO オフで再ビルド短縮。Dockerfile は `backend/Dockerfile` と `frontend/Dockerfile` に分割（コンテキストはリポジトリルートのまま）
@@ -175,7 +175,7 @@
 1. **プロフィールでのピン表示**  
    ピン API はメニューから叩ける。プロフィール先頭への表示が残る。
 2. **ブロック / ミュートのタイムライン除外**  
-   一覧と解除 UI は揃った。バックエンドで対象ノートを隠すフィルタが未実装。
+   ブロックとミュートの変更後、再読み込み前に表示済みの投稿をどう扱うか検証する。
 3. **Web Push / サムネの手動 E2E**  
    `VAPID_PRIVATE_KEY` 設定 → 設定画面で有効化 → 通知発火。画像 UP → `.thumb` が返るか。
 4. **TOTP**（必要なら）API + 設定 UI。

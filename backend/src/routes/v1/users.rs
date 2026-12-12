@@ -2,7 +2,7 @@
 
 use crate::auth::{hash_password, verify_password};
 use crate::db::cache;
-use crate::db::queries::actors::{ACTOR_COLUMNS, ActorRow};
+use crate::db::queries::actors::{ActorRow, actor_columns};
 use crate::db::queries::{
     block_user as block, follow_request_state, follow_user as follow, get_actor_by_id,
     get_actor_by_username, get_followers, get_following, get_user_notes, is_blocking, is_following,
@@ -136,30 +136,33 @@ pub async fn change_password(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    let hash = actor
-        .password_hash
-        .as_ref()
-        .ok_or_else(|| AppError::Validation("No password set".to_string()))?;
+    let new_hash = tokio::task::spawn_blocking(move || {
+        let hash = actor
+            .password_hash
+            .ok_or_else(|| AppError::Validation("No password set".to_string()))?;
 
-    if !verify_password(&request.current_password, hash)? {
-        return Err(AppError::Unauthorized(
-            "Invalid current password".to_string(),
-        ));
-    }
+        if !verify_password(&request.current_password, &hash)? {
+            return Err(AppError::Unauthorized(
+                "Invalid current password".to_string(),
+            ));
+        }
 
-    if request.new_password.len() < 8 {
-        return Err(AppError::Validation(
-            "Password must be at least 8 characters".to_string(),
-        ));
-    }
+        if request.new_password.len() < 8 {
+            return Err(AppError::Validation(
+                "Password must be at least 8 characters".to_string(),
+            ));
+        }
 
-    if request.new_password == request.current_password {
-        return Err(AppError::Validation(
-            "New password must be different from the current one".to_string(),
-        ));
-    }
+        if request.new_password == request.current_password {
+            return Err(AppError::Validation(
+                "New password must be different from the current one".to_string(),
+            ));
+        }
 
-    let new_hash = hash_password(&request.new_password)?;
+        hash_password(&request.new_password)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
     sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
         .bind(auth.user_id.to_string())
         .bind(new_hash)
@@ -205,6 +208,7 @@ pub async fn show_user(
 }
 
 pub async fn user_notes(
+    auth: Option<Extension<AuthUser>>,
     State(state): State<AppState>,
     Path(username): Path<String>,
     Query(paging): Query<PagingQuery>,
@@ -223,7 +227,10 @@ pub async fn user_notes(
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    Ok(Json(rows_to_dtos(&state, notes).await))
+    let mut notes = rows_to_dtos(&state, notes).await;
+    crate::db::queries::visibility::filter_feed(state.db(), auth.map(|a| a.user_id), &mut notes)
+        .await?;
+    Ok(Json(notes))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,11 +345,17 @@ pub async fn follow_user(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let accepted = !target.is_locked;
-    if existing != Some(true) {
-        follow(state.db(), &auth.user_id, &target_id, accepted)
+    if target.is_suspended
+        || is_blocking(state.db(), &target_id, &auth.user_id)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-
+            .map_err(|e| AppError::Internal(e.to_string()))?
+        || is_blocking(state.db(), &auth.user_id, &target_id)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    {
+        return Err(AppError::Forbidden("Cannot follow this account".into()));
+    }
+    if existing != Some(true) && follow(state.db(), &auth.user_id, &target_id, accepted).await? {
         let sender = get_actor_by_id(state.db(), &auth.user_id)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -541,8 +554,10 @@ pub async fn search_users(
 ) -> Result<Json<Vec<User>>> {
     let limit = query.limit.unwrap_or(20).min(100);
 
-    let rows = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users
+    let rows = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users
          WHERE username_lower ILIKE '%' || lower($1) || '%'
             OR COALESCE(name, '') ILIKE '%' || $1 || '%'
          LIMIT $2"
@@ -568,8 +583,10 @@ pub async fn suggested_users(
 
     // ローカル優先は FE 側で host フィルタ。DB は人気順の最小クエリのみ。
     let rows = if let Some(ref me) = exclude {
-        sqlx::query_as::<_, ActorRow>(&format!(
-            "SELECT {ACTOR_COLUMNS} FROM users
+        sqlx::query_as::<_, ActorRow>(concat!(
+            "SELECT ",
+            actor_columns!(),
+            " FROM users
              WHERE id <> $1
              ORDER BY followers_count DESC, notes_count DESC
              LIMIT $2"
@@ -579,8 +596,10 @@ pub async fn suggested_users(
         .fetch_all(state.db())
         .await
     } else {
-        sqlx::query_as::<_, ActorRow>(&format!(
-            "SELECT {ACTOR_COLUMNS} FROM users
+        sqlx::query_as::<_, ActorRow>(concat!(
+            "SELECT ",
+            actor_columns!(),
+            " FROM users
              ORDER BY followers_count DESC, notes_count DESC
              LIMIT $1"
         ))
@@ -628,44 +647,15 @@ pub async fn accept_follow_request(
     Path(id): Path<String>,
 ) -> Result<Json<UserRelation>> {
     let target_id = parse_actor_id(&id)?;
-    let me = auth.user_id.to_string();
-    let target = target_id.to_string();
-
-    let mut tx = state
-        .db()
-        .begin()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    sqlx::query(
-        "UPDATE follows SET is_accepted = true
-         WHERE follower_id = $1 AND followee_id = $2",
-    )
-    .bind(&target)
-    .bind(&me)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
-    sqlx::query("UPDATE users SET following_count = following_count + 1 WHERE id = $1")
-        .bind(&target)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    sqlx::query("UPDATE users SET followers_count = followers_count + 1 WHERE id = $1")
-        .bind(&me)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    tx.commit()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let notif = Notification::new(
-        crate::models::notification::NotificationType::FollowRequestAccepted,
-        target_id,
-        Some(auth.user_id),
-        None,
-    );
-    publish_notification(&state, &notif, None, None).await;
+    if crate::db::queries::follows::accept_request(state.db(), target_id, auth.user_id).await? {
+        let notif = Notification::new(
+            crate::models::notification::NotificationType::FollowRequestAccepted,
+            target_id,
+            Some(auth.user_id),
+            None,
+        );
+        publish_notification(&state, &notif, None, None).await;
+    }
 
     Ok(Json(build_relation(&state, auth.user_id, target_id).await?))
 }
