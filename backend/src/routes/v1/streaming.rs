@@ -12,6 +12,7 @@ use axum::{
 };
 use serde::Deserialize;
 use shared::StreamEvent;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 use tracing::{debug, warn};
 
 use crate::AppError;
@@ -25,6 +26,8 @@ use std::time::Duration;
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {
     token: Option<String>,
+    #[serde(default)]
+    resync: bool,
 }
 
 pub async fn streaming_handler(
@@ -41,10 +44,16 @@ pub async fn streaming_handler(
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, state, user_id, token)))
+        .on_upgrade(move |socket| handle_socket(socket, state, user_id, token, query.resync)))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId, token: String) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    user_id: ActorId,
+    token: String,
+    resync: bool,
+) {
     let user_id_str = user_id.to_string();
     debug!("Streaming connection opened for {user_id_str}");
 
@@ -53,7 +62,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId,
 
     loop {
         tokio::select! {
-            bus_msg = bus_rx.recv() => {
+            bus_msg = receive_event(&mut bus_rx, resync, &user_id_str) => {
                 match bus_msg {
                     Ok(event) => {
                         let Some(frame) = event.for_viewer(user_id) else { continue };
@@ -76,10 +85,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, user_id: ActorId,
                         };
                         if !send(&mut socket, Message::Text(payload)).await { break; }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("Stream bus lagged by {n} messages for {user_id_str}");
+                    Err(RecvError::Lagged(_)) => {
+                        send(&mut socket, Message::Close(None)).await;
+                        break;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(RecvError::Closed) => break,
                 }
             }
             msg = socket.recv() => {
@@ -128,4 +138,45 @@ async fn frame_access(
         .map(|n| n.id.as_str())
         .collect();
     stream_access(state.db(), viewer, token, &ids, sender).await
+}
+
+async fn receive_event<T: Clone>(
+    rx: &mut Receiver<T>,
+    resync: bool,
+    user_id: &str,
+) -> Result<T, RecvError> {
+    loop {
+        let result = rx.recv().await;
+        if let Err(RecvError::Lagged(n)) = result {
+            warn!("Stream bus lagged by {n} messages for {user_id}");
+            // Legacy clients have no recovery protocol. Continue from the oldest retained event.
+            if !resync {
+                continue;
+            }
+        }
+        return result;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lag_requires_reconnect_only_for_opted_in_clients() {
+        let (tx, mut legacy) = tokio::sync::broadcast::channel(1);
+        let mut current = tx.subscribe();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        assert_eq!(
+            receive_event(&mut current, true, "test").await,
+            Err(RecvError::Lagged(1))
+        );
+        assert_eq!(receive_event(&mut legacy, false, "test").await, Ok(2));
+        drop(tx);
+        assert_eq!(
+            receive_event(&mut legacy, false, "test").await,
+            Err(RecvError::Closed)
+        );
+    }
 }

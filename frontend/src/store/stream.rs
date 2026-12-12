@@ -11,6 +11,7 @@ use shared::StreamEvent;
 
 #[derive(Clone, Copy)]
 pub struct StreamStore {
+    pub refresh: RwSignal<()>,
     pub latest_note: RwSignal<Option<Note>>,
     pub deleted_ids: RwSignal<HashSet<String>>,
 }
@@ -18,6 +19,7 @@ pub struct StreamStore {
 impl StreamStore {
     pub fn new() -> Self {
         Self {
+            refresh: RwSignal::new(()),
             latest_note: RwSignal::new(None),
             deleted_ids: RwSignal::new(HashSet::new()),
         }
@@ -84,7 +86,7 @@ impl SeenNoteBuffer {
 #[cfg(target_arch = "wasm32")]
 pub fn connect_stream(token: String, stream: StreamStore, notif_store: NotificationStore) {
     use futures_util::StreamExt;
-    use gloo_net::websocket::{Message, futures::WebSocket};
+    use gloo_net::websocket::{Message, State, futures::WebSocket};
     use gloo_timers::future::TimeoutFuture;
 
     let Some(window) = web_sys::window() else {
@@ -96,13 +98,22 @@ pub fn connect_stream(token: String, stream: StreamStore, notif_store: Notificat
         Some("https:") => "wss",
         _ => "ws",
     };
-    let url = format!("{protocol}://{host}/api/v1/streaming?token={token}");
+    let url = format!("{protocol}://{host}/api/v1/streaming?resync=true&token={token}");
 
     // The owning Effect cancels both the socket and pending retry on logout.
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         let mut seen = SeenNoteBuffer::new(200);
+        let mut reconnecting = false;
         loop {
             if let Ok(mut ws) = WebSocket::open(&url) {
+                // WebSocket::open returns before the upgrade completes.
+                while matches!(ws.state(), State::Connecting) {
+                    TimeoutFuture::new(50).await;
+                }
+                if matches!(ws.state(), State::Open) && reconnecting {
+                    stream.latest_note.set(None);
+                    stream.refresh.set(());
+                }
                 while let Some(message) = ws.next().await {
                     let Ok(message) = message else { break };
                     let Message::Text(text) = message else {
@@ -130,6 +141,7 @@ pub fn connect_stream(token: String, stream: StreamStore, notif_store: Notificat
                     }
                 }
             }
+            reconnecting = true;
             TimeoutFuture::new(3_000).await;
         }
     });
