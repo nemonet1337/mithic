@@ -11,6 +11,7 @@ use shared::StreamEvent;
 
 #[derive(Clone, Copy)]
 pub struct StreamStore {
+    pub refresh: RwSignal<()>,
     pub latest_note: RwSignal<Option<Note>>,
     pub deleted_ids: RwSignal<HashSet<String>>,
 }
@@ -18,6 +19,7 @@ pub struct StreamStore {
 impl StreamStore {
     pub fn new() -> Self {
         Self {
+            refresh: RwSignal::new(()),
             latest_note: RwSignal::new(None),
             deleted_ids: RwSignal::new(HashSet::new()),
         }
@@ -31,11 +33,12 @@ impl StreamStore {
     }
 
     pub fn visible(&self, notes: Vec<Note>) -> Vec<Note> {
-        let deleted = self.deleted_ids.get();
-        notes
-            .into_iter()
-            .filter(|n| !note_is_deleted(n, &deleted))
-            .collect()
+        self.deleted_ids.with(|deleted| {
+            notes
+                .into_iter()
+                .filter(|n| !note_is_deleted(n, deleted))
+                .collect()
+        })
     }
 }
 
@@ -82,10 +85,9 @@ impl SeenNoteBuffer {
 
 #[cfg(target_arch = "wasm32")]
 pub fn connect_stream(token: String, stream: StreamStore, notif_store: NotificationStore) {
-    use gloo_timers::callback::Timeout;
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen::closure::Closure;
-    use web_sys::{CloseEvent, MessageEvent, WebSocket};
+    use futures_util::StreamExt;
+    use gloo_net::websocket::{Message, State, futures::WebSocket};
+    use gloo_timers::future::TimeoutFuture;
 
     let Some(window) = web_sys::window() else {
         return;
@@ -96,68 +98,53 @@ pub fn connect_stream(token: String, stream: StreamStore, notif_store: Notificat
         Some("https:") => "wss",
         _ => "ws",
     };
-    let url = format!("{protocol}://{host}/api/v1/streaming?token={token}");
+    let url = format!("{protocol}://{host}/api/v1/streaming?resync=true&token={token}");
 
-    let Ok(ws) = WebSocket::new(&url) else {
-        web_sys::console::warn_1(&"failed to open Mithic websocket".into());
-        return;
-    };
-
-    let seen = RwSignal::new(SeenNoteBuffer::new(200));
-
-    let onmessage =
-        Closure::<dyn FnMut(MessageEvent)>::wrap(Box::new(move |event: MessageEvent| {
-            if let Some(text) = event.data().as_string() {
-                match serde_json::from_str::<StreamEvent>(&text) {
-                    Ok(StreamEvent::Note(note)) => {
-                        let note = *note;
-                        if note.visibility == NoteVisibility::Specified {
-                            return;
-                        }
-                        let id = note.id.clone();
-                        let is_new = seen.try_update(|buf| buf.insert(id)).unwrap_or(false);
-                        if is_new {
-                            stream.latest_note.set(Some(note));
-                        }
-                    }
-                    Ok(StreamEvent::Notification(notification)) => {
-                        let notification = *notification;
-                        if notification
-                            .note
-                            .as_ref()
-                            .is_some_and(|n| n.visibility == NoteVisibility::Specified)
+    // The owning Effect cancels both the socket and pending retry on logout.
+    leptos::task::spawn_local_scoped_with_cancellation(async move {
+        let mut seen = SeenNoteBuffer::new(200);
+        let mut reconnecting = false;
+        loop {
+            if let Ok(mut ws) = WebSocket::open(&url) {
+                // WebSocket::open returns before the upgrade completes.
+                while matches!(ws.state(), State::Connecting) {
+                    TimeoutFuture::new(50).await;
+                }
+                if matches!(ws.state(), State::Open) && reconnecting {
+                    stream.latest_note.set(None);
+                    stream.refresh.set(());
+                }
+                while let Some(message) = ws.next().await {
+                    let Ok(message) = message else { break };
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    match serde_json::from_str::<StreamEvent>(&text) {
+                        Ok(StreamEvent::Note(note))
+                            if note.visibility != NoteVisibility::Specified
+                                && seen.insert(note.id.clone()) =>
                         {
-                            return;
+                            stream.latest_note.set(Some(*note))
                         }
-                        notif_store
-                            .unread_notifications
-                            .update(|c| *c = c.saturating_add(1));
+                        Ok(StreamEvent::Notification(n))
+                            if !n
+                                .note
+                                .as_ref()
+                                .is_some_and(|n| n.visibility == NoteVisibility::Specified) =>
+                        {
+                            notif_store
+                                .unread_notifications
+                                .update(|count| *count = count.saturating_add(1));
+                        }
+                        Ok(StreamEvent::NoteDeleted { id }) => stream.mark_deleted(id),
+                        _ => {}
                     }
-                    Ok(StreamEvent::NoteDeleted { id }) => {
-                        stream.mark_deleted(id);
-                    }
-                    Err(_) => {}
                 }
             }
-        }));
-
-    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-    onmessage.forget();
-
-    let token_for_close = token.clone();
-    let stream_for_close = stream;
-    let store_for_close = notif_store;
-    let onclose = Closure::<dyn FnMut(CloseEvent)>::wrap(Box::new(move |_| {
-        let tok = token_for_close.clone();
-        let stream = stream_for_close;
-        let store = store_for_close;
-        Timeout::new(3_000, move || {
-            connect_stream(tok, stream, store);
-        })
-        .forget();
-    }));
-    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-    onclose.forget();
+            reconnecting = true;
+            TimeoutFuture::new(3_000).await;
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]

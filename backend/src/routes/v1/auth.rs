@@ -19,19 +19,27 @@ use crate::state::AppState;
 
 const REFRESH_EXPIRY_HOURS: i64 = 24 * 30;
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize, Deserialize)]
 struct RefreshClaims {
     sub: String,
     exp: usize,
     typ: String,
+    #[serde(default)]
+    session: Option<String>,
 }
 
-fn generate_refresh_token(user_id: &str, secret: &str) -> Result<String> {
+fn session_hash(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+fn generate_refresh_token(user_id: &str, secret: &str, access: &str) -> Result<String> {
     let exp = (Utc::now().timestamp() + REFRESH_EXPIRY_HOURS * 3600) as usize;
     let claims = RefreshClaims {
         sub: user_id.to_string(),
         exp,
         typ: "refresh".to_string(),
+        session: Some(session_hash(access)),
     };
     encode(
         &Header::default(),
@@ -41,16 +49,33 @@ fn generate_refresh_token(user_id: &str, secret: &str) -> Result<String> {
     .map_err(|e| AppError::Internal(format!("Failed to generate refresh token: {e}")))
 }
 
-async fn token_pair(state: &AppState, actor: &crate::models::actor::Actor) -> Result<TokenPair> {
+async fn token_pair(
+    state: &AppState,
+    actor: &crate::models::actor::Actor,
+    previous: Option<&str>,
+) -> Result<TokenPair> {
+    if actor.is_suspended {
+        return Err(AppError::Forbidden("Account is suspended".into()));
+    }
     let access = generate_jwt(
         &actor.id.to_string(),
         &state.config().jwt_secret,
         state.config().jwt_expiry_hours,
     )?;
-    let refresh = generate_refresh_token(&actor.id.to_string(), &state.config().jwt_secret)?;
-    update_actor_token(state.db(), &actor.id, Some(access.clone()))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let refresh =
+        generate_refresh_token(&actor.id.to_string(), &state.config().jwt_secret, &access)?;
+    let updated = sqlx::query(
+        "UPDATE users SET token = $2 WHERE id = $1 AND NOT is_suspended
+        AND ($3::text IS NULL OR token = $3)",
+    )
+    .bind(actor.id.to_string())
+    .bind(&access)
+    .bind(previous)
+    .execute(state.db())
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AppError::Unauthorized("Session expired".into()));
+    }
     Ok(TokenPair {
         access_token: access,
         refresh_token: refresh,
@@ -68,7 +93,7 @@ pub async fn login(
         &request.password,
     )
     .await?;
-    Ok(Json(token_pair(&state, &actor).await?))
+    Ok(Json(token_pair(&state, &actor, None).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,7 +132,7 @@ pub async fn register(
         email: request.email,
     };
     let actor = register_user(state.db(), signup, &state.config().instance_url).await?;
-    Ok(Json(token_pair(&state, &actor).await?))
+    Ok(Json(token_pair(&state, &actor, None).await?))
 }
 
 pub async fn refresh(
@@ -116,16 +141,7 @@ pub async fn refresh(
 ) -> Result<Json<TokenPair>> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 
-    #[derive(Debug, Deserialize)]
-    struct Claims {
-        sub: String,
-        #[allow(dead_code)]
-        exp: i64,
-        #[serde(default)]
-        typ: String,
-    }
-
-    let data = decode::<Claims>(
+    let data = decode::<RefreshClaims>(
         &request.refresh_token,
         &DecodingKey::from_secret(state.config().jwt_secret.as_bytes()),
         &Validation::new(Algorithm::HS256),
@@ -147,7 +163,32 @@ pub async fn refresh(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::Unauthorized("User not found".to_string()))?;
 
-    Ok(Json(token_pair(&state, &actor).await?))
+    let current = actor
+        .token
+        .as_deref()
+        .ok_or_else(|| AppError::Unauthorized("Session expired".into()))?;
+    // Pre-upgrade pairs have no session hash or jti. Only permit that combination.
+    let matches = match data.claims.session {
+        Some(hash) => hash == session_hash(current),
+        None => {
+            let mut validation = Validation::new(Algorithm::HS256);
+            validation.validate_exp = false; // stored access token may have expired
+            decode::<crate::auth::Claims>(
+                current,
+                &DecodingKey::from_secret(state.config().jwt_secret.as_bytes()),
+                &validation,
+            )
+            .is_ok_and(|data| {
+                data.claims.jti.is_none()
+                    && data.claims.typ == "access"
+                    && data.claims.sub == actor.id.to_string()
+            })
+        }
+    };
+    if !matches {
+        return Err(AppError::Unauthorized("Session expired".into()));
+    }
+    Ok(Json(token_pair(&state, &actor, Some(current)).await?))
 }
 
 pub async fn logout(

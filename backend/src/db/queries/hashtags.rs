@@ -1,18 +1,30 @@
 use crate::db::Db;
-use crate::db::queries::notes::{NOTE_COLUMNS, NoteRow};
+use crate::db::queries::notes::{NoteRow, note_columns};
 use crate::db::queries::timeline::{NoteWithAuthor, attach_authors};
 use anyhow::Result;
 
-pub async fn get_notes_by_tag(db: &Db, tag: &str, limit: usize) -> Result<Vec<NoteWithAuthor>> {
+pub async fn get_notes_by_tag(
+    db: &Db,
+    tag: &str,
+    viewer: Option<crate::models::actor::ActorId>,
+    limit: usize,
+) -> Result<Vec<NoteWithAuthor>> {
     let tag_str = tag.to_lowercase();
     let limit = limit.min(100) as i64;
 
-    let notes = sqlx::query_as::<_, NoteRow>(&format!(
-        "SELECT {NOTE_COLUMNS} FROM notes
-         WHERE $1 = ANY(tags)
+    let notes = sqlx::query_as::<_, NoteRow>(concat!(
+        "SELECT ",
+        note_columns!(),
+        " FROM notes
+         WHERE $2 = ANY(tags) AND ",
+        super::visibility::readable!(),
+        " AND ",
+        super::visibility::unmuted!(),
+        "
          ORDER BY id DESC
-         LIMIT $2"
+         LIMIT $3"
     ))
+    .bind(viewer.map(|id| id.to_string()))
     .bind(tag_str)
     .bind(limit)
     .fetch_all(db)
@@ -29,7 +41,7 @@ pub async fn get_notes_by_tag(db: &Db, tag: &str, limit: usize) -> Result<Vec<No
 pub async fn get_trending_tags(db: &Db, limit: usize) -> Result<Vec<(String, u64)>> {
     let rows: Vec<Vec<String>> = sqlx::query_scalar(
         "SELECT tags FROM notes
-         WHERE array_length(tags, 1) > 0
+         WHERE visibility = 'public' AND array_length(tags, 1) > 0
          ORDER BY id DESC
          LIMIT 1000",
     )

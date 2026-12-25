@@ -1,6 +1,7 @@
+use super::visibility::{readable, unmuted};
 use crate::db::Db;
-use crate::db::queries::actors::{ACTOR_COLUMNS, ActorRow};
-use crate::db::queries::notes::{NOTE_COLUMNS, NoteRow};
+use crate::db::queries::actors::{ActorRow, actor_columns};
+use crate::db::queries::notes::{NoteRow, note_columns};
 use crate::models::actor::Actor;
 use crate::models::actor::ActorId;
 use crate::models::note::{Note, NoteId};
@@ -15,7 +16,7 @@ pub struct NoteWithAuthor {
 /// notes を取得し、著者を `id = ANY($1)` で一括取得して Rust 側で zip する。
 async fn fetch_notes(
     db: &Db,
-    base_where: &str,
+    base_where: &'static str,
     user_id: Option<&str>,
     limit: usize,
     since_id: Option<NoteId>,
@@ -23,30 +24,24 @@ async fn fetch_notes(
 ) -> anyhow::Result<Vec<NoteWithAuthor>> {
     let limit = limit.min(100) as i64;
 
-    // base_where が $1 を使うのは user_id を取るクエリだけ。
-    let mut next = if user_id.is_some() { 2 } else { 1 };
-    let mut sql = format!("SELECT {NOTE_COLUMNS} FROM notes WHERE {base_where}");
-    if since_id.is_some() {
-        sql.push_str(&format!(" AND id > ${next}"));
-        next += 1;
-    }
-    if until_id.is_some() {
-        sql.push_str(&format!(" AND id < ${next}"));
-        next += 1;
-    }
-    sql.push_str(&format!(" ORDER BY id DESC LIMIT ${next}"));
-
-    let mut q = sqlx::query_as::<_, NoteRow>(&sql);
+    use sqlx::Arguments;
+    let mut args = sqlx::postgres::PgArguments::default();
     if let Some(user_id) = user_id {
-        q = q.bind(user_id.to_string());
+        args.add(user_id).map_err(anyhow::Error::from_boxed)?;
     }
+    let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::with_arguments(
+        concat!("SELECT ", note_columns!(), " FROM notes WHERE "),
+        args,
+    );
+    q.push(base_where);
     if let Some(since) = since_id {
-        q = q.bind(since.to_string());
+        q.push(" AND id > ").push_bind(since.to_string());
     }
     if let Some(until) = until_id {
-        q = q.bind(until.to_string());
+        q.push(" AND id < ").push_bind(until.to_string());
     }
-    let rows = q.bind(limit).fetch_all(db).await?;
+    q.push(" ORDER BY id DESC LIMIT ").push_bind(limit);
+    let rows = q.build_query_as::<NoteRow>().fetch_all(db).await?;
     let notes = rows
         .into_iter()
         .map(Note::try_from)
@@ -66,8 +61,10 @@ pub async fn attach_authors(db: &Db, notes: Vec<Note>) -> anyhow::Result<Vec<Not
         return Ok(Vec::new());
     }
     let ids: Vec<String> = notes.iter().map(|n| n.actor_id.to_string()).collect();
-    let rows = sqlx::query_as::<_, ActorRow>(&format!(
-        "SELECT {ACTOR_COLUMNS} FROM users WHERE id = ANY($1)"
+    let rows = sqlx::query_as::<_, ActorRow>(concat!(
+        "SELECT ",
+        actor_columns!(),
+        " FROM users WHERE id = ANY($1)"
     ))
     .bind(&ids)
     .fetch_all(db)
@@ -130,15 +127,16 @@ pub async fn get_home_timeline(
     // サブクエリ内の `follower_id` は follows 側を指すので外側の actor_id は修飾不要。
     fetch_notes(
         db,
-        "(actor_id = $1
-           OR (
-             actor_id IN (SELECT followee_id FROM follows WHERE follower_id = $1 AND is_accepted)
-             AND visibility <> 'specified'
-           )
-           OR (
-             visibility = 'specified'
-             AND $1 = ANY(visible_user_ids)
-           ))",
+        concat!(
+            readable!(),
+            " AND ",
+            unmuted!(),
+            " AND (
+            actor_id = $1 OR visibility = 'specified' OR EXISTS (
+              SELECT 1 FROM follows f WHERE f.follower_id = $1
+              AND f.followee_id = notes.actor_id AND f.is_accepted
+            ))"
+        ),
         Some(&user_id.to_string()),
         limit,
         since_id,
@@ -170,14 +168,20 @@ pub async fn get_user_notes(
 pub async fn get_note_replies(
     db: &Db,
     note_id: &NoteId,
+    viewer: Option<ActorId>,
     limit: usize,
 ) -> anyhow::Result<Vec<NoteWithAuthor>> {
     let limit = limit.min(100) as i64;
-    let notes = sqlx::query_as::<_, NoteRow>(&format!(
-        "SELECT {NOTE_COLUMNS} FROM notes
-         WHERE reply_id = $1
-         ORDER BY id ASC LIMIT $2"
+    let notes = sqlx::query_as::<_, NoteRow>(concat!(
+        "SELECT ",
+        note_columns!(),
+        " FROM notes
+         WHERE reply_id = $2 AND ",
+        readable!(),
+        "
+         ORDER BY id ASC LIMIT $3"
     ))
+    .bind(viewer.map(|id| id.to_string()))
     .bind(note_id.to_string())
     .bind(limit)
     .fetch_all(db)
@@ -191,14 +195,20 @@ pub async fn get_note_replies(
 pub async fn get_note_quotes(
     db: &Db,
     note_id: &NoteId,
+    viewer: Option<ActorId>,
     limit: usize,
 ) -> anyhow::Result<Vec<NoteWithAuthor>> {
     let limit = limit.min(100) as i64;
-    let notes = sqlx::query_as::<_, NoteRow>(&format!(
-        "SELECT {NOTE_COLUMNS} FROM notes
-         WHERE renote_id = $1 AND text IS NOT NULL
-         ORDER BY id DESC LIMIT $2"
+    let notes = sqlx::query_as::<_, NoteRow>(concat!(
+        "SELECT ",
+        note_columns!(),
+        " FROM notes
+         WHERE renote_id = $2 AND text IS NOT NULL AND ",
+        readable!(),
+        "
+         ORDER BY id DESC LIMIT $3"
     ))
+    .bind(viewer.map(|id| id.to_string()))
     .bind(note_id.to_string())
     .bind(limit)
     .fetch_all(db)
@@ -215,8 +225,10 @@ pub async fn get_notes_with_authors_by_ids(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let notes = sqlx::query_as::<_, NoteRow>(&format!(
-        "SELECT {NOTE_COLUMNS} FROM notes WHERE id = ANY($1)"
+    let notes = sqlx::query_as::<_, NoteRow>(concat!(
+        "SELECT ",
+        note_columns!(),
+        " FROM notes WHERE id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(db)

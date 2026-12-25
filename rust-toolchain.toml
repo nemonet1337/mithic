@@ -1,0 +1,6 @@
+# apalis-redis 0.7 still depends on unit fallback removed in Rust 1.100.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
