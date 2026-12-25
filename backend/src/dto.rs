@@ -84,9 +84,10 @@ pub async fn notes_to_dtos(
         .iter()
         .filter_map(|r| r.note.renote_id.map(|id| id.to_string()))
         .collect();
-    let renotes = get_notes_with_authors_by_ids(state.db(), &renote_ids)
+    let mut renotes = get_notes_with_authors_by_ids(state.db(), &renote_ids)
         .await
         .unwrap_or_default();
+    renotes.retain(embeddable);
     let renote_map: HashMap<String, NoteWithAuthor> = renotes
         .into_iter()
         .map(|row| (row.note.id.to_string(), row))
@@ -199,13 +200,14 @@ pub fn note_to_dto(note: &Note, author: User) -> NoteDto {
 
 pub async fn note_to_dto_full(state: &AppState, note: &Note, author: User) -> NoteDto {
     let mut files: Vec<String> = note.file_ids.clone();
-    let renotes = if let Some(rid) = note.renote_id {
+    let mut renotes = if let Some(rid) = note.renote_id {
         get_notes_with_authors_by_ids(state.db(), &[rid.to_string()])
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    renotes.retain(embeddable);
     if let Some(target) = renotes.first() {
         files.extend(target.note.file_ids.iter().cloned());
     }
@@ -322,4 +324,13 @@ async fn load_polls(
         .into_iter()
         .map(|(nid, (_, poll))| (nid, poll))
         .collect()
+}
+
+// Embedded content can enter viewer-independent caches and public events.
+fn embeddable(row: &NoteWithAuthor) -> bool {
+    !row.author.is_suspended
+        && matches!(
+            row.note.visibility,
+            shared::NoteVisibility::Public | shared::NoteVisibility::Home
+        )
 }

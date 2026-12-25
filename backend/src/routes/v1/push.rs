@@ -42,11 +42,7 @@ pub async fn subscribe(
             "endpoint, keys.p256dh and keys.auth are required".to_string(),
         ));
     }
-    if !(request.endpoint.starts_with("https://") || request.endpoint.starts_with("http://")) {
-        return Err(AppError::Validation(
-            "endpoint must be an http(s) URL".to_string(),
-        ));
-    }
+    crate::ssrf::validate_public_url(&request.endpoint)?;
 
     let sub = upsert_push_subscription(
         state.db(),

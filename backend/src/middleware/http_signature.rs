@@ -172,6 +172,9 @@ pub async fn verify_http_signature(
         return Err(SignatureError::VerificationFailed);
     }
 
+    if method == axum::http::Method::POST && !signed_by_actor(&body_bytes, &signature.key_id) {
+        return Err(SignatureError::VerificationFailed);
+    }
     info!("HTTP signature verified successfully");
     let request = Request::from_parts(parts, Body::from(body_bytes));
     Ok(next.run(request).await)
@@ -180,7 +183,7 @@ pub async fn verify_http_signature(
 async fn fetch_actor_public_key(state: &AppState, key_id: &str) -> Result<String, AppError> {
     use redis::AsyncCommands;
 
-    let cache_key = format!("actor_key:{key_id}");
+    let cache_key = format!("actor_key:v2:{key_id}");
     let mut redis = state.redis().clone();
     let cached: Option<String> = redis.get(&cache_key).await.ok();
     if let Some(public_key_pem) = cached {
@@ -191,17 +194,13 @@ async fn fetch_actor_public_key(state: &AppState, key_id: &str) -> Result<String
     let actor_url = key_id.split('#').next().unwrap_or(key_id);
     info!("Fetching public key for actor: {actor_url}");
 
-    crate::ssrf::validate_public_url(actor_url)?;
-
-    let response = state
-        .http_client()
-        .get(actor_url)
-        .header("Accept", "application/activity+json, application/ld+json")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to fetch actor: {e}")))?;
-
+    let response = crate::ssrf::public_get(
+        state.http_client(),
+        actor_url,
+        "application/activity+json, application/ld+json",
+        Duration::from_secs(10),
+    )
+    .await?;
     if !response.status().is_success() {
         return Err(AppError::Internal(format!(
             "Actor fetch failed with status: {}",
@@ -213,22 +212,50 @@ async fn fetch_actor_public_key(state: &AppState, key_id: &str) -> Result<String
     let actor_data: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| AppError::Internal(format!("Failed to parse actor JSON: {e}")))?;
 
-    if let Some(id) = actor_data.get("id").and_then(|v| v.as_str())
-        && id != actor_url
-    {
-        return Err(AppError::Internal(format!(
-            "Actor id mismatch: expected {actor_url}, got {id}"
-        )));
-    }
-
-    let public_key_pem = actor_data
-        .get("publicKey")
-        .and_then(|pk| pk.get("publicKeyPem"))
-        .and_then(|pem| pem.as_str())
-        .ok_or_else(|| AppError::Internal("Public key not found in actor data".to_string()))?;
-
+    let public_key_pem = actor_key(&actor_data, actor_url, key_id)
+        .ok_or_else(|| AppError::Validation("Invalid actor key binding".into()))?;
     let pem_string = public_key_pem.to_string();
     let _: Result<(), _> = redis.set_ex(&cache_key, &pem_string, 24 * 60 * 60).await;
     info!("Successfully fetched and cached public key for: {key_id}");
     Ok(pem_string)
+}
+
+fn actor_key<'a>(data: &'a serde_json::Value, actor: &str, key_id: &str) -> Option<&'a str> {
+    let key = data.get("publicKey")?;
+    if data.get("id")?.as_str()? != actor
+        || key.get("id")?.as_str()? != key_id
+        || key.get("owner")?.as_str()? != actor
+    {
+        return None;
+    }
+    key.get("publicKeyPem")?.as_str()
+}
+
+fn signed_by_actor(body: &[u8], key_id: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        actor: String,
+    }
+    let owner = key_id.split('#').next().unwrap_or_default();
+    serde_json::from_slice::<Envelope>(body).is_ok_and(|e| e.actor == owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn key_owner_and_activity_actor_must_agree() {
+        let actor = "https://example.org/u/a";
+        let key = format!("{actor}#main-key");
+        let mut data =
+            json!({"id":actor,"publicKey":{"id":key,"owner":actor,"publicKeyPem":"pem"}});
+        assert_eq!(actor_key(&data, actor, &key), Some("pem"));
+        data["publicKey"]["owner"] = json!("other");
+        assert!(actor_key(&data, actor, &key).is_none());
+        assert!(signed_by_actor(
+            json!({"actor":actor}).to_string().as_bytes(),
+            &key
+        ));
+        assert!(!signed_by_actor(br#"{"actor":"other"}"#, &key));
+    }
 }

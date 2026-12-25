@@ -70,6 +70,11 @@ impl AppState {
         config: AppConfig,
     ) -> anyhow::Result<Self> {
         let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(crate::ssrf::PublicDns))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()?;
@@ -146,6 +151,6 @@ impl AppState {
     }
 
     pub fn publish_stream(&self, event: StreamBroadcast) {
-        let _ = self.inner.stream_tx.send(event);
+        let _ = self.inner.stream_tx.send(Arc::new(event));
     }
 }

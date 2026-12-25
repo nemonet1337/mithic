@@ -23,19 +23,9 @@ pub struct PagingQuery {
     pub until_id: Option<String>,
 }
 
+pub(crate) use crate::models::note::parse_note_id;
 pub fn parse_optional_note_id(raw: &Option<String>) -> Result<Option<NoteId>> {
-    match raw {
-        Some(value) => value
-            .parse::<NoteId>()
-            .map(Some)
-            .map_err(|_| AppError::Validation("Invalid note id".to_string())),
-        None => Ok(None),
-    }
-}
-
-pub fn parse_note_id(raw: &str) -> Result<NoteId> {
-    raw.parse::<NoteId>()
-        .map_err(|_| AppError::Validation("Invalid note id".to_string()))
+    raw.as_deref().map(parse_note_id).transpose()
 }
 
 pub fn parse_actor_id(raw: &str) -> Result<ActorId> {

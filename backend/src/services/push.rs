@@ -69,6 +69,7 @@ async fn send_one(
         return Ok(());
     };
 
+    crate::ssrf::validate_public_url(&sub.endpoint).map_err(|e| PushSendError::Other(e.into()))?;
     let endpoint: axum::http::Uri = sub
         .endpoint
         .parse()
@@ -99,7 +100,7 @@ async fn send_one(
         .body(body)
         .send()
         .await
-        .map_err(|e| PushSendError::Other(anyhow::anyhow!("web push send: {e}")))?;
+        .map_err(|e| PushSendError::Other(e.without_url().into()))?;
 
     let status = resp.status();
     if status.is_success() {
@@ -129,15 +130,23 @@ pub async fn deliver_web_push(state: &AppState, recipient_id: ActorId, dto: &Not
         }
     };
 
+    match crate::db::queries::notifications::can_deliver(state.db(), recipient_id, &dto.id).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            warn!("Push access check failed: {e}");
+            return;
+        }
+    }
     let payload = notification_payload(dto);
     for sub in subs {
         match send_one(state, &sub, &payload).await {
-            Ok(()) => debug!("Web push sent to {}", sub.endpoint),
+            Ok(()) => debug!("Web push sent"),
             Err(PushSendError::Stale) => {
                 let _ = delete_push_subscription_by_endpoint(state.db(), &sub.endpoint).await;
-                debug!("Removed stale push subscription {}", sub.endpoint);
+                debug!("Removed stale push subscription");
             }
-            Err(PushSendError::Other(e)) => warn!("Web push failed for {}: {e}", sub.endpoint),
+            Err(PushSendError::Other(e)) => warn!("Web push failed: {e}"),
         }
     }
 }

@@ -9,14 +9,15 @@ rust-version.workspace = true
 [dependencies]
 leptos = { version = "0.8", default-features = false, features = ["csr"] }
 leptos_router = { version = "0.8", default-features = false }
-gloo-net = { version = "0.7", features = ["http"] }
+gloo-net = { version = "0.7", default-features = false, features = ["http", "json", "websocket"] }
 gloo-timers = { version = "0.4", features = ["futures"] }
 gloo-storage = "0.4"
+futures-util.workspace = true
 leptos_icons = "0.7"
 icondata = "0.7"
 serde.workspace = true
 serde_json.workspace = true
-shared = { path = "../shared" }
+shared.workspace = true
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

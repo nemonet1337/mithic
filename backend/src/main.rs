@@ -38,8 +38,11 @@ async fn main() -> Result<()> {
 
     // 連合配送ワーカーを同一プロセスで並走
     let federation_service = state.federation_service().clone();
-    let worker_handle = tokio::spawn(async move {
-        if let Err(e) = worker::run_delivery_worker(queue_storage, federation_service).await {
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let mut worker_handle = tokio::spawn(async move {
+        if let Err(e) =
+            worker::run_delivery_worker(queue_storage, federation_service, shutdown).await
+        {
             tracing::error!("Delivery worker exited with error: {e:#}");
         }
     });
@@ -58,8 +61,15 @@ async fn main() -> Result<()> {
     .await?;
 
     // HTTP 終了後に配送ワーカーを止める
-    worker_handle.abort();
-    let _ = worker_handle.await;
+    let _ = stop.send(());
+    match tokio::time::timeout(std::time::Duration::from_secs(40), &mut worker_handle).await {
+        Ok(result) => result?,
+        Err(_) => {
+            tracing::warn!("Delivery worker drain timed out");
+            worker_handle.abort();
+            let _ = worker_handle.await;
+        }
+    }
 
     info!("Server shut down gracefully");
     Ok(())

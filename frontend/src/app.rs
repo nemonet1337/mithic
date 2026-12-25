@@ -24,19 +24,17 @@ pub fn App() -> impl IntoView {
     let stream = StreamStore::new();
     provide_context(stream);
 
-    let last_stream_token = RwSignal::new(None::<String>);
+    let stream_token = Memo::new(move |_| {
+        auth_for_stream
+            .me
+            .with(|me| me.as_ref().and_then(|_| auth_for_stream.token.get()))
+    });
     Effect::new(move |_| {
-        if auth_for_stream.me.get().is_none() {
-            return;
+        stream.latest_note.set(None);
+        notifications.unread_notifications.set(0);
+        if let Some(token) = stream_token.get() {
+            connect_stream(token, stream, notifications);
         }
-        let Some(token) = auth_for_stream.token.get() else {
-            return;
-        };
-        if last_stream_token.get_untracked().as_ref() == Some(&token) {
-            return;
-        }
-        last_stream_token.set(Some(token.clone()));
-        connect_stream(token, stream, notifications);
     });
 
     view! {

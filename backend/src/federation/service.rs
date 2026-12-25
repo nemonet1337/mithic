@@ -34,8 +34,24 @@ pub struct FederationService {
     /// actor URI → パース済み秘密鍵のプロセス内キャッシュ
     key_cache: Arc<RwLock<HashMap<String, Arc<RsaPrivateKey>>>>,
     /// ホスト単位の同時接続制限セマフォ (default: 6並列)
-    host_semaphores: DashMap<String, Arc<Semaphore>>,
+    host_semaphores: Arc<DashMap<String, Arc<Semaphore>>>,
 }
+
+#[derive(Debug)]
+struct DeliveryStatus(reqwest::StatusCode);
+
+impl DeliveryStatus {
+    fn permanent(&self) -> bool {
+        matches!(self.0.as_u16(), 400 | 404 | 405 | 410 | 413 | 415 | 422)
+    }
+}
+
+impl std::fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Inbox HTTP status {}", self.0)
+    }
+}
+impl std::error::Error for DeliveryStatus {}
 
 impl FederationService {
     pub fn new(
@@ -52,7 +68,7 @@ impl FederationService {
             http_client,
             instance_url,
             key_cache: Arc::new(RwLock::new(HashMap::new())),
-            host_semaphores: DashMap::new(),
+            host_semaphores: Arc::new(DashMap::new()),
         }
     }
 
@@ -60,7 +76,7 @@ impl FederationService {
     fn get_host_semaphore(&self, host: &str) -> Arc<Semaphore> {
         self.host_semaphores
             .entry(host.to_string())
-            .or_insert(Arc::new(Semaphore::new(6)))
+            .or_insert_with(|| Arc::new(Semaphore::new(6)))
             .clone()
     }
 
@@ -78,16 +94,17 @@ impl FederationService {
             return Ok(());
         }
         let mut storage = self.storage.clone();
+        let mut failure = None;
         for inbox_url in inbox_urls {
             let delivery = ActivityDelivery {
                 inbox_url,
                 activity: activity.clone(),
             };
             if let Err(e) = storage.push(delivery).await {
-                error!("Failed to push delivery to apalis: {}", e);
+                failure = Some(e);
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// 秘密鍵 PEM をパースしキャッシュする
@@ -121,7 +138,7 @@ impl FederationService {
         activity: &serde_json::Value,
         actor: &Actor,
     ) -> anyhow::Result<()> {
-        info!("Delivering signed activity to {}", inbox_url);
+        crate::ssrf::validate_public_url(inbox_url)?;
 
         let actor_uri = actor
             .uri
@@ -139,7 +156,7 @@ impl FederationService {
 
         // Host-level semaphore for concurrent connection limiting
         let semaphore = self.get_host_semaphore(&host);
-        let _permit = semaphore.acquire().await;
+        let _permit = semaphore.acquire().await?;
 
         let private_key = self.signing_key_for(actor).await?;
         let signed = http_sig::sign_post(&private_key, &key_id, &path, &host, &body);
@@ -157,22 +174,11 @@ impl FederationService {
             .send()
             .await;
 
-        match response {
-            Ok(resp) => {
-                if resp.status().is_success() {
-                    info!("Successfully delivered to {}", inbox_url);
-                    Ok(())
-                } else {
-                    let status = resp.status();
-                    error!("Delivery failed to {}: {}", inbox_url, status);
-                    Err(anyhow::anyhow!("HTTP error: {}", status))
-                }
-            }
-            Err(e) => {
-                error!("Delivery error to {}: {}", inbox_url, e);
-                Err(e.into())
-            }
+        let response = response.map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(DeliveryStatus(response.status()).into());
         }
+        Ok(())
     }
 
     pub async fn broadcast_to_followers(
@@ -188,7 +194,10 @@ impl FederationService {
         let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT u.inbox, u.shared_inbox
              FROM follows f JOIN users u ON u.id = f.follower_id
-             WHERE f.followee_id = $1 AND u.host IS NOT NULL",
+             WHERE f.followee_id = $1 AND f.is_accepted AND u.host IS NOT NULL
+               AND NOT u.is_suspended AND NOT EXISTS (
+                 SELECT 1 FROM blocks WHERE (blocker_id = $1 AND blocked_id = u.id)
+                 OR (blocked_id = $1 AND blocker_id = u.id))",
         )
         .bind(actor_id)
         .fetch_all(&self.db)
@@ -269,7 +278,7 @@ impl FederationService {
              FROM follows f
              JOIN users follower ON follower.id = f.follower_id
              JOIN users followee ON followee.id = f.followee_id
-             WHERE followee.uri = $1 AND follower.host IS NULL",
+             WHERE followee.uri = $1 AND f.is_accepted AND follower.host IS NULL AND NOT follower.is_suspended",
         )
         .bind(remote_actor_uri)
         .fetch_one(&self.db)
@@ -291,7 +300,7 @@ impl FederationService {
                 keys.clear();
                 drop(keys);
                 let host_n = host_semaphores.len();
-                host_semaphores.clear();
+                host_semaphores.retain(|_, sem| Arc::strong_count(sem) > 1);
                 if key_n > 0 || host_n > 0 {
                     info!(
                         "Federation cache janitor cleared key_cache={key_n} host_semaphores={host_n}"
@@ -362,23 +371,19 @@ impl FederationService {
     /// リモートアクターを取得し JSON-LD を `Actor` へ変換する (TODO Phase F3)
     pub async fn fetch_remote_actor(&self, actor_url: &str) -> anyhow::Result<Option<Actor>> {
         // スキーム限定 + 取得 JSON の id 一致でなりすましを防ぐ
-        let parsed = url::Url::parse(actor_url)?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            anyhow::bail!("Actor URL scheme not allowed");
-        }
-
-        let response = self
-            .http_client
-            .get(actor_url)
-            .header("Accept", "application/activity+json")
-            .send()
-            .await?;
-
+        let response = crate::ssrf::public_get(
+            &self.http_client,
+            actor_url,
+            "application/activity+json",
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
         if !response.status().is_success() {
             return Ok(None);
         }
 
-        let data: serde_json::Value = response.json().await?;
+        let body = crate::ssrf::read_body_limited(response, 1_048_576).await?;
+        let data: serde_json::Value = serde_json::from_slice(&body)?;
         let id = data
             .get("id")
             .and_then(|v| v.as_str())
@@ -410,7 +415,9 @@ impl FederationService {
         // Dead Inbox Circuit Breaker (P-G8 / P-G9)
         if self.is_inbox_dead(host).await {
             warn!("Skipping delivery to dead inbox host: {}", host);
-            self.push_dlq(&job).await;
+            self.push_dlq(&job)
+                .await
+                .map_err(|e| self.to_apalis_error(e))?;
             return Ok(());
         }
 
@@ -419,14 +426,13 @@ impl FederationService {
             .and_then(|v| v.as_str())
             .ok_or_else(|| self.to_apalis_error(anyhow::anyhow!("Missing actor in activity")))?;
 
-        let actor_result: Option<Actor> = crate::db::queries::get_actor_by_uri(&self.db, actor_id)
+        let actor = crate::db::queries::get_actor_by_uri(&self.db, actor_id)
             .await
-            .ok()
-            .flatten();
-
-        let actor = actor_result.ok_or_else(|| {
-            self.to_apalis_error(anyhow::anyhow!("Actor not found: {}", actor_id))
-        })?;
+            .map_err(|e| self.to_apalis_error(e))?
+            .ok_or_else(|| self.to_apalis_error(anyhow::anyhow!("Delivery actor not found")))?;
+        if actor.is_suspended || actor.is_remote() {
+            return Ok(());
+        }
 
         match self.deliver_signed(inbox_url, activity, &actor).await {
             Ok(_) => {
@@ -434,11 +440,22 @@ impl FederationService {
                 Ok(())
             }
             Err(e) => {
-                error!("Delivery failed to {}: {}", inbox_url, e);
+                warn!("Delivery to {host} failed: {e}");
+                if e.downcast_ref::<DeliveryStatus>()
+                    .is_some_and(DeliveryStatus::permanent)
+                {
+                    self.push_dlq(&job)
+                        .await
+                        .map_err(|e| self.to_apalis_error(e))?;
+                    return Ok(());
+                }
                 self.handle_delivery_failure(host).await;
                 // デッド inbox または繰り返し失敗時は DLQ に残す
                 if self.is_inbox_dead(host).await {
-                    self.push_dlq(&job).await;
+                    self.push_dlq(&job)
+                        .await
+                        .map_err(|e| self.to_apalis_error(e))?;
+                    return Ok(());
                 }
                 Err(self.to_apalis_error(e))
             }
@@ -446,25 +463,15 @@ impl FederationService {
     }
 
     /// 配送を諦めたジョブを DLQ へ残す
-    pub async fn push_dlq(&self, job: &ActivityDelivery) {
+    async fn push_dlq(&self, job: &ActivityDelivery) -> anyhow::Result<()> {
         let mut conn = self.redis.manager();
-        let payload = match serde_json::to_string(job) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Failed to serialize DLQ payload: {e}");
-                return;
-            }
-        };
-        let result: Result<(), _> = redis::cmd("LPUSH")
+        let payload = serde_json::to_string(job)?;
+        redis::cmd("LPUSH")
             .arg(DLQ_KEY)
-            .arg(&payload)
-            .query_async(&mut conn)
-            .await;
-        if let Err(e) = result {
-            warn!("Failed to LPUSH to DLQ: {e}");
-        } else {
-            info!("Pushed failed delivery to DLQ: {}", job.inbox_url);
-        }
+            .arg(payload)
+            .query_async::<()>(&mut conn)
+            .await?;
+        Ok(())
     }
 
     async fn is_inbox_dead(&self, host: &str) -> bool {
@@ -639,6 +646,19 @@ mod tests {
         );
         assert!(actor.public_key.is_some());
         assert!(actor.is_remote());
+    }
+
+    #[test]
+    fn classifies_delivery_status() {
+        use reqwest::StatusCode;
+        assert!(super::DeliveryStatus(StatusCode::GONE).permanent());
+        for code in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert!(!super::DeliveryStatus(code).permanent());
+        }
     }
 
     #[test]

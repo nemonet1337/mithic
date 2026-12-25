@@ -1,11 +1,11 @@
 //! Notes CRUD / reactions / renote / favorite / pin / polls / search
 
 use crate::db::cache;
-use crate::db::queries::notes::{NOTE_COLUMNS, NoteRow};
+use crate::db::queries::notes::{NoteRow, note_columns};
 use crate::db::queries::{
     add_favorite, add_reaction, create_note, delete_note, get_actor_by_id, get_note_by_id,
-    get_note_quotes, get_note_replies, get_reaction_by_actor, is_following,
-    remove_all_reactions_by_actor, remove_favorite, remove_reaction,
+    get_note_quotes, get_note_replies, get_reaction_by_actor, remove_all_reactions_by_actor,
+    remove_favorite, remove_reaction,
 };
 use crate::models::note::{Note, NoteId, NoteVisibility};
 use crate::models::notification::{Notification, NotificationType};
@@ -29,49 +29,21 @@ use crate::routes::v1::common::{ok_null, parse_note_id};
 use crate::services::note::{create_note_service, publish_notification};
 use crate::state::AppState;
 
+use crate::models::actor::ActorId;
+use crate::services::note::ensure_note_visible;
+
 const NOTE_CACHE_TTL: u64 = 3600;
 
-async fn ensure_note_visible(
+async fn fetch_note_dto(
     state: &AppState,
-    note: &Note,
-    viewer: Option<crate::models::actor::ActorId>,
-) -> Result<()> {
-    match note.visibility {
-        NoteVisibility::Public | NoteVisibility::Home => Ok(()),
-        NoteVisibility::Followers => {
-            let Some(viewer_id) = viewer else {
-                return Err(AppError::Forbidden("Followers-only note".to_string()));
-            };
-            if viewer_id == note.actor_id {
-                return Ok(());
-            }
-            let follows = is_following(state.db(), &viewer_id, &note.actor_id)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            if follows {
-                Ok(())
-            } else {
-                Err(AppError::Forbidden("Followers-only note".to_string()))
-            }
-        }
-        NoteVisibility::Specified => {
-            let Some(viewer_id) = viewer else {
-                return Err(AppError::Forbidden("Specified-visibility note".to_string()));
-            };
-            if viewer_id == note.actor_id || note.visible_user_ids.contains(&viewer_id) {
-                Ok(())
-            } else {
-                Err(AppError::Forbidden("Specified-visibility note".to_string()))
-            }
-        }
-    }
-}
-
-pub async fn fetch_note_dto(state: &AppState, note_id: &NoteId) -> Result<(Note, NoteDto)> {
+    note_id: &NoteId,
+    viewer: ActorId,
+) -> Result<(Note, NoteDto)> {
     let note = get_note_by_id(state.db(), note_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Note not found".to_string()))?;
+    ensure_note_visible(state.db(), note.id, Some(viewer)).await?;
     let author = get_actor_by_id(state.db(), &note.actor_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
@@ -86,8 +58,13 @@ pub async fn create_note_route(
     Json(request): Json<CreateNoteRequest>,
 ) -> Result<Json<NoteDto>> {
     let dto = create_note_service(&state, auth.user_id, request).await?;
-    let note_key = format!("note:{}", dto.id);
-    let _ = cache::set_json(state.redis(), &note_key, &dto, NOTE_CACHE_TTL).await;
+    if matches!(
+        dto.visibility,
+        NoteVisibility::Public | NoteVisibility::Home
+    ) {
+        let note_key = format!("note:v2:{}", dto.id);
+        let _ = cache::set_json(state.redis(), &note_key, &dto, NOTE_CACHE_TTL).await;
+    }
     Ok(Json(dto))
 }
 
@@ -105,15 +82,16 @@ pub async fn show_note(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Note not found".to_string()))?;
 
-    ensure_note_visible(&state, &note, viewer).await?;
+    ensure_note_visible(state.db(), note.id, viewer).await?;
 
-    let is_publicish = matches!(
-        note.visibility,
-        NoteVisibility::Public | NoteVisibility::Home
-    );
+    let cacheable = note.renote_id.is_none()
+        && matches!(
+            note.visibility,
+            NoteVisibility::Public | NoteVisibility::Home
+        );
 
-    if is_publicish {
-        let note_key = format!("note:{note_id}");
+    if cacheable {
+        let note_key = format!("note:v2:{note_id}");
         if let Some(mut dto) = cache::get_json::<NoteDto>(state.redis(), &note_key).await {
             if let Some(vid) = viewer {
                 apply_viewer_reaction(&state, &mut dto, &vid.to_string()).await;
@@ -129,14 +107,20 @@ pub async fn show_note(
         .ok_or_else(|| AppError::NotFound("Author not found".to_string()))?;
 
     let mut dto = note_to_dto_full(&state, &note, actor_to_user(&author)).await;
-    if is_publicish {
-        let note_key = format!("note:{note_id}");
+    if cacheable {
+        let note_key = format!("note:v2:{note_id}");
         let _ = cache::set_json(state.redis(), &note_key, &dto, NOTE_CACHE_TTL).await;
         if let Some(vid) = viewer {
             apply_viewer_reaction(&state, &mut dto, &vid.to_string()).await;
             return Ok(Json(dto).into_response());
         }
         return Ok(json_with_cache(&headers, dto, CC_PUBLIC_NOTE));
+    }
+    if let Some(target) = dto.renote_id.as_deref()
+        && !crate::db::queries::visibility::can_read(state.db(), viewer, parse_note_id(target)?)
+            .await?
+    {
+        dto.renote = None;
     }
     if let Some(vid) = viewer {
         apply_viewer_reaction(&state, &mut dto, &vid.to_string()).await;
@@ -162,28 +146,18 @@ pub async fn delete_note_route(
     delete_note(state.db(), &note_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
-    let _ = cache::delete(state.redis(), &format!("note:{note_id}")).await;
-    state.publish_stream(StreamBroadcast::NoteDeleted {
-        id: note_id.to_string(),
-    });
-    sqlx::query(
-        "UPDATE users
-         SET notes_count = GREATEST(notes_count - 1, 0)
-         WHERE id = $1",
-    )
-    .bind(auth.user_id.to_string())
-    .execute(state.db())
-    .await
-    .ok();
+    let _ = cache::delete(state.redis(), &format!("note:v2:{note_id}")).await;
+    state.publish_stream(StreamBroadcast::deleted(&note));
     Ok(ok_null())
 }
 
 pub async fn note_replies(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<NoteDto>>> {
     let note_id = parse_note_id(&id)?;
-    let rows = get_note_replies(state.db(), &note_id, 100)
+    let rows = get_note_replies(state.db(), &note_id, auth.map(|a| a.user_id), 100)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(
@@ -193,10 +167,11 @@ pub async fn note_replies(
 
 pub async fn note_quotes(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<NoteDto>>> {
     let note_id = parse_note_id(&id)?;
-    let rows = get_note_quotes(state.db(), &note_id, 100)
+    let rows = get_note_quotes(state.db(), &note_id, auth.map(|a| a.user_id), 100)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(
@@ -218,7 +193,7 @@ pub async fn add_reaction_route(
     Json(body): Json<ReactionBody>,
 ) -> Result<Json<Vec<ReactionSummary>>> {
     let note_id = parse_note_id(&id)?;
-    let (note, dto) = fetch_note_dto(&state, &note_id).await?;
+    let (note, dto) = fetch_note_dto(&state, &note_id, auth.user_id).await?;
     let emoji = body.emoji.trim().to_string();
     if emoji.is_empty() {
         return Err(AppError::Validation("Reaction is required".to_string()));
@@ -293,7 +268,7 @@ pub async fn add_reaction_route(
         }
     }
 
-    let _ = cache::delete(state.redis(), &format!("note:{note_id}")).await;
+    let _ = cache::delete(state.redis(), &format!("note:v2:{note_id}")).await;
     let mine = get_reaction_by_actor(state.db(), &note_id.to_string(), &auth.user_id.to_string())
         .await
         .ok()
@@ -332,7 +307,7 @@ pub async fn remove_reaction_route(
         crate::services::note::deliver_reaction(&state, &reactor, &note, &emoji, true).await;
     }
 
-    let _ = cache::delete(state.redis(), &format!("note:{note_id}")).await;
+    let _ = cache::delete(state.redis(), &format!("note:v2:{note_id}")).await;
     Ok(ok_null())
 }
 
@@ -342,8 +317,7 @@ pub async fn renote_route(
     Path(id): Path<String>,
 ) -> Result<Json<NoteDto>> {
     let target_note_id = parse_note_id(&id)?;
-    let (target_note, target_dto) = fetch_note_dto(&state, &target_note_id).await?;
-    ensure_note_visible(&state, &target_note, Some(auth.user_id)).await?;
+    let (target_note, target_dto) = fetch_note_dto(&state, &target_note_id, auth.user_id).await?;
     if !matches!(
         target_note.visibility,
         NoteVisibility::Public | NoteVisibility::Home
@@ -357,12 +331,6 @@ pub async fn renote_route(
     renote.renote_id = Some(target_note_id);
 
     let created = create_note(state.db(), &renote)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    sqlx::query("UPDATE notes SET renote_count = renote_count + 1 WHERE id = $1")
-        .bind(target_note_id.to_string())
-        .execute(state.db())
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
@@ -382,7 +350,9 @@ pub async fn renote_route(
     }
 
     let dto = note_to_dto_full(&state, &created, actor_to_user(&author)).await;
-    state.publish_stream(StreamBroadcast::Note(Box::new(dto.clone())));
+    if let Some(event) = StreamBroadcast::note(dto.clone()) {
+        state.publish_stream(event);
+    }
     Ok(Json(dto))
 }
 
@@ -392,31 +362,7 @@ pub async fn unrenote_route(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let target_note_id = parse_note_id(&id)?;
-    let deleted: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM notes
-         WHERE actor_id = $1 AND renote_id = $2
-         RETURNING id",
-    )
-    .bind(auth.user_id.to_string())
-    .bind(target_note_id.to_string())
-    .fetch_all(state.db())
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let deleted_count = deleted.len() as i64;
-
-    if deleted_count > 0 {
-        sqlx::query(
-            "UPDATE notes
-             SET renote_count = GREATEST(renote_count - $2, 0)
-             WHERE id = $1",
-        )
-        .bind(target_note_id.to_string())
-        .bind(deleted_count)
-        .execute(state.db())
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    }
+    crate::db::queries::notes::undo_renote(state.db(), auth.user_id, target_note_id).await?;
     Ok(ok_null())
 }
 
@@ -426,10 +372,11 @@ pub async fn favorite_route(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let note_id = parse_note_id(&id)?;
-    let _ = get_note_by_id(state.db(), &note_id)
+    let note = get_note_by_id(state.db(), &note_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Note not found".to_string()))?;
+    ensure_note_visible(state.db(), note.id, Some(auth.user_id)).await?;
     add_favorite(state.db(), &auth.user_id, &note_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -454,10 +401,11 @@ pub async fn pin_route(
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let note_id = parse_note_id(&id)?;
-    let _ = get_note_by_id(state.db(), &note_id)
+    let note = get_note_by_id(state.db(), &note_id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Note not found".to_string()))?;
+    ensure_note_visible(state.db(), note.id, Some(auth.user_id)).await?;
 
     let pinned: i64 = sqlx::query_scalar("SELECT count(*) FROM user_note_pins WHERE user_id = $1")
         .bind(auth.user_id.to_string())
@@ -513,6 +461,7 @@ pub async fn vote_route(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Note not found".to_string()))?;
+    ensure_note_visible(state.db(), note.id, Some(auth.user_id)).await?;
 
     if !note.has_poll {
         return Err(AppError::Validation("Note is not a poll".to_string()));
@@ -538,21 +487,11 @@ pub async fn vote_route(
         return Err(AppError::Validation("Choice out of range".to_string()));
     }
 
-    let already: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM poll_votes WHERE poll_id = $1 AND actor_id = $2 LIMIT 1",
-    )
-    .bind(&poll_id)
-    .bind(auth.user_id.to_string())
-    .fetch_optional(state.db())
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
-    if already.is_some() {
-        return Err(AppError::Validation("Already voted".to_string()));
+    if !crate::db::queries::vote_poll(state.db(), &poll_id, &auth.user_id.to_string(), body.choice)
+        .await?
+    {
+        return Err(AppError::Validation("Already voted".into()));
     }
-
-    crate::db::queries::vote_poll(state.db(), &poll_id, &auth.user_id.to_string(), body.choice)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(ok_null())
 }
 
@@ -562,9 +501,6 @@ pub struct SearchNotesQuery {
     pub limit: Option<usize>,
 }
 
-const SEARCH_VIS_PUBLIC_OR_HOME: &str = "(visibility = 'public' OR visibility = 'home')";
-const SEARCH_VIS_HOME: &str = "visibility = 'home'";
-
 fn cached_public_is_complete(page_len: usize, page_limit: usize) -> bool {
     page_len < page_limit
 }
@@ -573,18 +509,21 @@ async fn query_search_notes(
     state: &AppState,
     q: &str,
     limit: usize,
-    visibility: &str,
+    include_public: bool,
 ) -> Result<Vec<NoteDto>> {
-    let sql = format!(
-        "SELECT {NOTE_COLUMNS} FROM notes
+    let sql = concat!(
+        "SELECT ",
+        note_columns!(),
+        " FROM notes
          WHERE text ILIKE '%' || $1 || '%'
-           AND {visibility}
+           AND (visibility = 'home' OR ($3 AND visibility = 'public'))
          ORDER BY id DESC
          LIMIT $2"
     );
-    let rows = sqlx::query_as::<_, NoteRow>(&sql)
+    let rows = sqlx::query_as::<_, NoteRow>(sql)
         .bind(q)
         .bind(limit as i64)
+        .bind(include_public)
         .fetch_all(state.db())
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -601,17 +540,22 @@ async fn query_search_notes(
     Ok(crate::routes::v1::common::rows_to_dtos(state, rows).await)
 }
 /// 公開 TL がページに収まる間は Redis を先に見る。空の q は DB の ILIKE。
-// ponytail: 公開TLがページに収まる間だけ Redis を正にする。ページが満杯なら SurrealDB。CONTAINS が遅くなったら SurrealDB FULLTEXT。Meilisearch/ES は足さない。
 pub async fn search_notes(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Query(query): Query<SearchNotesQuery>,
 ) -> Result<Json<Vec<NoteDto>>> {
+    let mut hits = search_page(&state, query).await?;
+    crate::db::queries::visibility::filter_feed(state.db(), auth.map(|a| a.user_id), &mut hits)
+        .await?;
+    Ok(Json(hits))
+}
+
+async fn search_page(state: &AppState, query: SearchNotesQuery) -> Result<Vec<NoteDto>> {
     let limit = query.limit.unwrap_or(20).min(100);
     let q = query.q;
     if q.is_empty() {
-        return Ok(Json(
-            query_search_notes(&state, &q, limit, SEARCH_VIS_PUBLIC_OR_HOME).await?,
-        ));
+        return query_search_notes(state, &q, limit, true).await;
     }
 
     for page_limit in [100usize, 50, 40, 20, 10] {
@@ -627,16 +571,14 @@ pub async fn search_notes(
             .into_iter()
             .filter(|n| n.visibility == NoteVisibility::Public && n.content.contains(&q))
             .collect();
-        hits.extend(query_search_notes(&state, &q, limit, SEARCH_VIS_HOME).await?);
+        hits.extend(query_search_notes(state, &q, limit, false).await?);
         hits.sort_by(|a, b| b.id.cmp(&a.id));
         hits.dedup_by(|a, b| a.id == b.id);
         hits.truncate(limit);
-        return Ok(Json(hits));
+        return Ok(hits);
     }
 
-    Ok(Json(
-        query_search_notes(&state, &q, limit, SEARCH_VIS_PUBLIC_OR_HOME).await?,
-    ))
+    query_search_notes(state, &q, limit, true).await
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+pub(crate) mod audience;
 pub mod http_sig;
 pub mod service;
 
