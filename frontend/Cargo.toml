@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 leptos = { version = "0.8", default-features = false, features = ["csr"] }
 leptos_router = { version = "0.8", default-features = false }
-gloo-net = { version = "0.7", default-features = false, features = ["http", "json", "websocket"] }
+gloo-net = { version = "0.8", default-features = false, features = ["http", "json", "websocket"] }
 gloo-timers = { version = "0.4", features = ["futures"] }
 gloo-storage = "0.4"
 futures-util.workspace = true
